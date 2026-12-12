@@ -39,7 +39,7 @@ function cardHTML(eng, idx) {
   <div class="card" id="card-${eng.id}" data-id="${eng.id}"
        style="--accent:${ACCENTS[idx % 3]}">
     <div class="card-top">
-      <div class="eng-name">${esc(eng.label)}<span class="exe">${esc(eng.exe.join(" / "))}</span></div>
+      <div class="eng-name">${esc(engLabel(eng.label))}<span class="exe">${esc(eng.exe.join(" / "))}</span></div>
       <div class="pill" data-role="pill"></div>
     </div>
     <div class="pids" data-role="pids"></div>
@@ -170,7 +170,7 @@ function updateSockets() {
     const tags = $("[data-role=tags]", el);
     tags.innerHTML = here.map((e) => {
       const idx = state.engines.findIndex((x) => x.id === e.id);
-      return `<span class="sock-tag" style="color:${ACCENTS[idx % 3]}">${esc(e.label)}</span>`;
+      return `<span class="sock-tag" style="color:${ACCENTS[idx % 3]}">${esc(engLabel(e.label))}</span>`;
     }).join("");
 
     // 点阵着色

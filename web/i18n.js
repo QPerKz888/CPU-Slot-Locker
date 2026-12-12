@@ -187,6 +187,25 @@ const I18N = {
   },
 };
 
+/* 内置默认引擎名的本地化：默认名跟随语言；用户在 config.json 里
+ * 自改的名字属于用户数据，任何语言下都原样显示。 */
+const ENGINE_LABELS = (() => {
+  const defs = {
+    strata: { zh: "Strata 引擎", en: "Strata Engine", ru: "Движок Strata" },
+    llama:  { zh: "Llama 引擎",  en: "Llama Engine",  ru: "Движок Llama" },
+  };
+  const map = {};
+  for (const id in defs) {
+    for (const l in defs[id]) map[defs[id][l]] = defs[id];
+  }
+  return map;
+})();
+
+function engLabel(label) {
+  const hit = ENGINE_LABELS[label];
+  return hit ? hit[I18n.lang] : label;
+}
+
 const I18n = {
   lang: null,
   serverLang: "auto",
@@ -293,7 +312,15 @@ const I18n = {
     const p = Object.assign({}, entry.params);
     if (p.err != null && typeof p.err === "number") p.err = this.err(p.err);
     if (p.codes) p.codes = this.codes(p.codes);
-    if (Array.isArray(p.plan)) p.plan = p.plan.join((I18N[this.lang] || I18N.zh).joiner);
+    if (p.label != null) p.label = engLabel(p.label);
+    if (Array.isArray(p.plan)) {
+      p.plan = p.plan.map((s) => {
+        for (const name in ENGINE_LABELS) {
+          if (s.indexOf(name) !== -1) s = s.split(name).join(engLabel(name));
+        }
+        return s;
+      }).join((I18N[this.lang] || I18N.zh).joiner);
+    }
     return this.t(entry.key, p);
   },
 };
