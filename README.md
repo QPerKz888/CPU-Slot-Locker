@@ -1,6 +1,12 @@
-# 插槽控制器 Slot Lock
+# Slot Lock — CPU Slot Locker
 
-> **TL;DR (EN)** — On any Windows box with **>64 logical processors** (dual socket, EPYC,
+🌐 [中文](README.zh-cn.md) · **English** · [Русский](README.ru.md)
+
+Tested on 2× Xeon E5-2686 v4 (72 logical cores). Assigns and locks the
+**Strata engine / Unsloth llama engine** to a whole physical CPU (socket),
+taking each process over the moment it appears and re-pinning every second.
+
+> **TL;DR** — On any Windows box with **>64 logical processors** (dual socket, EPYC,
 > Threadripper…), Task Manager's "Set affinity" fails with *Access denied* once a process
 > spans processor groups, and llama.cpp's `--cpu-mask` explicitly doesn't support >64 CPUs
 > on Windows. This tool pins whole engines to a physical CPU (NUMA node = processor group)
@@ -9,108 +15,93 @@
 > Zero dependencies (Python stdlib + ctypes), web UI with GSAP, trilingual interface (中文/English/Русский).
 > Win7+. Works on Intel & AMD.
 
-双路 Xeon E5-2686 v4 ×2（72 逻辑核）实测可用。把 **Strata 引擎 / Unsloth llama 引擎**
-按整颗物理 CPU（插槽）分配与锁定，进程一出现即自动接管，运行期每秒重钉强制卡位。
+## Who has this disease? (other CPUs?)
 
-## 适用范围（是否通病？其它 CPU？）
+Yes — it is a flaw of the **Windows processor-group mechanism itself, independent of CPU brand or generation** (since Win7 / Server 2008R2):
 
-是的，这是 **Windows 处理器组机制的通病，与 CPU 品牌/代际无关**（Win7 / Server 2008R2 起）：
-
-| 机型 | 逻辑核 | 说明 |
+| Machine | Logical cores | Notes |
 |---|---|---|
-| 消费级 ≤64 线程（如 5950X/9950X） | ≤64 | 不存在"被拒绝"问题；本工具退化为普通亲和设置器，仍可做自动接管与锁定 |
-| 双路 Xeon、Xeon W、EPYC、Threadripper(-PRO) 等 | >64 | **同病同解**：组墙 + 定组墙 + 线程 API 锁完全一致 |
-| 单 NUMA 节点 >64 线程（大核数 EPYC、NPS4 细分等） | >64 | 一个插槽跨两个组，本工具启动时会警告；当前取主组（可扩多组模式） |
-| Linux | 任意 | 无处理器组机制，不受此病影响，本工具不适用 |
+| Consumer ≤64 threads (e.g. 5950X/9950X) | ≤64 | "Access denied" cannot occur; this tool degrades to a plain affinity setter, still with auto take-over & locking |
+| Dual Xeon, Xeon W, EPYC, Threadripper(-PRO), … | >64 | **Same disease, same cure**: group wall + confinement wall + thread-API lock are identical |
+| Single NUMA node with >64 threads (big-core EPYC, NPS4, …) | >64 | One socket spans two groups; the tool warns at startup and uses the primary group (multi-group mode is possible) |
+| Linux | any | No processor groups, immune; this tool is not applicable |
 
-## 快速使用
+## Quick start
 
-**方式一：SlotLock.exe（推荐，免装 Python）**
+**Option 1: SlotLock.exe (recommended, no Python needed)**
 
-1. 下载 Releases 里的 `SlotLock.exe`（或按文末"自行打包"自己构建），放到任意目录，双击 → UAC 确认 → 浏览器自动打开 `http://127.0.0.1:8757`。
-2. 它是独立后台进程：不依赖终端/IDE，关掉其它软件不会杀它；日志写在 exe 旁 `logs\slotlock.log`，配置持久化在 `config.json`。
-3. 运行中再次双击 exe = 直接重新打开 UI（单实例互斥，不会起第二份）。
-4. 开机自启（可选，登录触发 + 最高权限、无 UAC 弹窗）：命令行执行 `SlotLock.exe --autostart`；撤销用 `--no-autostart`。
-5. 停止：任务管理器结束 `SlotLock.exe`，或 UI 所在浏览器访问 `POST /api/shutdown`。
+1. Download `SlotLock.exe` from Releases (or build it per "Building the exe" below), drop it in any folder, double-click → accept UAC → your browser opens `http://127.0.0.1:8757`.
+2. It runs as a standalone background process: no terminal/IDE dependency; logs go to `logs\slotlock.log` next to the exe, settings persist in `config.json`.
+3. Double-clicking again while running = just re-open the UI (single-instance mutex; a second copy never starts).
+4. Autostart at logon (optional, runs with highest privileges, no UAC prompt): `SlotLock.exe --autostart`; undo with `--no-autostart`.
+5. Stop: kill `SlotLock.exe` in Task Manager, or send `POST /api/shutdown`.
 
-**方式二：源码运行**
+**Option 2: from source**
 
-双击 `启动控制器.bat`（需已安装 Python 3.8+，自动申请管理员）。关闭窗口即停止。
+Double-click `启动控制器.bat` (requires Python 3.8+; elevation is requested automatically). Closing the window stops it.
 
-**界面**：每个引擎一张卡片，点 `CPU 0 / CPU 1` 即分配并立即应用；中间金色圆钮 = **一键对调**。引擎未运行时显示"待启动"，被启动后 ≤1 秒自动接管钉核。
+**UI**: one card per engine — click `CPU 0 / CPU 1` to assign and apply instantly; the golden center button = **one-click swap**. An engine that isn't running shows "Idle" and gets taken over ≤1 s after it starts.
 
-**界面语言**：右上角 中文 / EN / Рус 一键切换（含事件流历史条目的实时重译）；首次打开按浏览器语言自动选择，你的选择会同时记住在浏览器与 `config.json` 的 `lang` 字段（换浏览器也跟随）。内置引擎的显示名同样跟随语言（`Strata 引擎 / Strata Engine / Движок Strata`）；若你在 `config.json` 里把 `label` 改成自定义名字，则任何语言下都原样显示。
+**Interface language**: top-right 中文 / EN / Рус switcher (history entries in the event stream are re-translated live). First run follows the browser language; your choice is remembered both in the browser and in `config.json` (`lang`), so other browsers follow too. Built-in engine display names localize as well (`Strata 引擎 / Strata Engine / Движок Strata`); a custom `label` set in `config.json` is shown verbatim in every language.
 
-## 为什么任务管理器 / 引擎自身都"被拒绝"（根因）
+## Why Task Manager / the engine itself get "Access denied" (root cause)
 
-本机 72 逻辑核 > 64，Windows 启用**处理器组**：组0 = NUMA0 = CPU0 插槽（36核），
-组1 = NUMA1 = CPU1 插槽。三堵墙叠在一起：
+With >64 logical cores Windows enables **processor groups**: group0 = NUMA0 = CPU0 socket (36 cores), group1 = NUMA1 = CPU1 socket. Three walls stack up:
 
-| 通道 | 机制 | 为什么失败 |
+| Channel | Mechanism | Why it fails |
 |---|---|---|
-| 任务管理器"设置相关性" | `SetProcessAffinityMask`（64 位、单组语义） | 线程横跨两个组后必然拒绝访问 → 你的"加载完就不能设"现象 |
-| llama.cpp `--cpu-mask` | `SetThreadAffinityMask`（同为 64 位单组） | 源码自带注释：`ggml_thread_apply_affinity` "TODO: support > 64 CPUs"，且 Windows NUMA 钉核是空桩 |
-| 线程组 API 直接调用 | `SetThreadGroupAffinity` | 进程未被"定组"（group-restricted）时一律 `ERROR_ACCESS_DENIED`，即使 SeDebug 也无法绕过 |
+| Task Manager "Set affinity" | `SetProcessAffinityMask` (64-bit, single-group semantics) | Once threads span two groups it must return Access denied → the "can't set it after the model loaded" symptom |
+| llama.cpp `--cpu-mask` | `SetThreadAffinityMask` (also 64-bit single-group) | The source admits it: `ggml_thread_apply_affinity` — "TODO: support > 64 CPUs"; the Windows NUMA pinning is an empty stub |
+| Calling thread-group APIs directly | `SetThreadGroupAffinity` | Returns `ERROR_ACCESS_DENIED` for any process not yet group-confined — not even SeDebugPrivilege bypasses this |
 
-## 本软件的破解方式（实测有效）
+## The break (verified working)
 
-**主通道：`SetProcessGroupAffinity`（kernelbase.dll）** —— live 进程直接跨组搬迁，
-内核自动把所有线程带到目标插槽；成功定组后：
-- 新建线程天然继承目标组（引擎自己扩容线程也跑不掉）；
-- 线程组 API 随之解锁，进入最强形态。
+**Primary channel: `SetProcessGroupAffinity` (kernelbase.dll)** — relocates a live process across groups; the kernel carries every thread to the target socket. Once confined:
+- new threads inherit the group automatically (the engine cannot escape by spawning more);
+- the per-thread group APIs unlock — strongest form.
 
-**补刀通道：`SetThreadGroupAffinity` 每秒重钉** —— 清掉任何漏网/漂移线程。
+**Secondary channel: `SetThreadGroupAffinity` re-pin every second** — sweeps any escaped or drifted thread.
 
-进程模式徽章：`·P定` = 进程已定组（最强）；`·T线` = 进程拒绝定组
-（仅出现在"先于本软件启动且线程已散在双组"的进程，Win32 内核限制），
-自动回退为线程级每秒重钉，**实际落位效果等同**。
+Process mode badge: `·P` = process confined (strongest); `·T` = process refused confinement (only happens to processes started before this tool whose threads already span both groups — a Win32 kernel limit). It then falls back to per-thread re-pinning every second, **with equivalent placement**.
 
-## 关于"劫持"（你提的馊主意，结论）
+## On "hijacking" (conclusions)
 
-- **启动阶段劫持：监视器本身就是**。引擎创建后 ≤1s 被抓到，此时线程还没散开，
-  进程定组一次成功 → **出生即进 bug 状态**，之后随便对调。这就是实测中
-  llama-server 77/77 线程一步到位的原因。
-- 若需要接管"插槽控制器没开着时启动的引擎"，可加 IFEO 启动重定向
-  （`Image File Execution Options\<exe>\Debugger` 指向一个用
-  `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY` 出生的启动代理）。注意副作用：
-  父程序（如 Unsloth Studio）的进程管理（stdout 管道 / 退出码 / kill）会指向
-  代理而非真引擎，可能干扰健康检查。需要时说一声即可实现。
-- **运行期 DLL 注入 / 远程线程劫持：不推荐**。线程组 API + 进程组迁移已覆盖
-  全部需求，注入只会引入稳定性与安全问题。
+- **Startup-stage hijack: the watcher already is one.** A new engine process is caught ≤1 s after creation, before its threads scatter — the group move succeeds on the first try → **born into the pinned state**, swap freely afterwards. This is why llama-server landed 77/77 threads in one shot.
+- To also cover engines started while Slot Lock was off, an IFEO launch shim works (`Image File Execution Options\<exe>\Debugger` pointing at a bootstrap that creates the process with `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY`). Caveat: the parent app's process management (stdout pipes / exit codes / kill) would then target the shim, which may disturb health checks. Say the word and it can be implemented.
+- **Runtime DLL injection / remote-thread hijacking: not recommended.** Thread-group APIs + process-group relocation already cover every need; injection only adds instability and security risk.
 
-## 配置（config.json）
+## Configuration (config.json)
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `interval_ms` | 重钉周期（默认 1000，可在 UI 改 250~10000） |
-| `apply_existing` | 是否接管"软件启动前已存在"的进程（默认 false，避免误伤） |
-| `engines[].exe` | 监听的进程名数组（当前：`strata.exe`、`llama-server.exe`） |
-| `engines[].cpu` | 分配的物理插槽（0/1），UI 修改会即时写回 |
+| `interval_ms` | Re-pin period (default 1000; UI allows 250–10000) |
+| `apply_existing` | Also take over processes that existed before the app started (default false, avoids surprises) |
+| `lang` | UI language `auto`/`zh`/`en`/`ru` |
+| `engines[].exe` | Process names to watch (currently `strata.exe`, `llama-server.exe`) |
+| `engines[].cpu` | Assigned physical socket (0/1); UI changes are written back instantly |
 
-当前进程名按实际环境固化：Strata = `strata.exe`（AppData\Local\Strata\components\engine\...\strata.exe）；
-Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`，由 Unsloth Studio 拉起）。
-注意别把 `python.exe` 加进监控名单——两家都用 python，名字会互相撞。
+Process names match this machine's setup: Strata = `strata.exe` (AppData\Local\Strata\components\engine\...\strata.exe); Llama = `llama-server.exe` (`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`, launched by Unsloth Studio). Do **not** add `python.exe` to the watch list — both stacks use Python and the names would clash.
 
-## 文件说明
+## Files
 
-| 文件 | 用途 |
+| File | Purpose |
 |---|---|
-| `SlotLock.exe`（Releases 下载） | 单文件成品：免 Python，双击即用 |
-| `启动控制器.bat` | 源码方式的自提权启动（找 Python → 起服务 → 开浏览器） |
-| `server.py` | 全部后端（纯标准库 + ctypes，零 pip 依赖） |
-| `web/` | 前端（HTML/CSS + GSAP 3.12.7 本地化 + `i18n.js` 中/英/俄三语字典，无网络也能用） |
-| `probe_topology.py` | 只读诊断：拓扑 + 任意 pid 的线程落位 |
-| `diag_affinity.py` / `diag_processmove.py` | 权限/进程组机制诊断（排查"拒绝访问"用） |
-| `restart-helper.bat` | 内部用的重启助手 |
-| `logs\slotlock.log` | exe 形态的运行日志（自动生成，超 2MB 自动截旧留新） |
+| `SlotLock.exe` (from Releases) | Single-file build: no Python, double-click to run |
+| `启动控制器.bat` | Source-mode launcher with self-elevation (find Python → serve → open browser) |
+| `server.py` | The entire backend (pure stdlib + ctypes, zero pip dependencies) |
+| `web/` | Frontend (HTML/CSS + vendored GSAP 3.12.7 + `i18n.js` zh/en/ru dictionaries — works offline) |
+| `probe_topology.py` | Read-only probe: topology + per-thread placement of any pid |
+| `diag_affinity.py` / `diag_processmove.py` | Permission / process-group diagnostics (for debugging "Access denied") |
+| `restart-helper.bat` | Internal restart helper |
+| `logs\slotlock.log` | Runtime log of the exe build (auto-created, truncated past 2 MB) |
 
-实际控制台界面（双路 72 核，两引擎分别锁定 CPU1 / CPU0）：
+The actual console (dual 72-core box, engines locked to CPU1 / CPU0):
 
 <img width="1718" height="982" alt="局部截取_20261212_093654" src="https://github.com/user-attachments/assets/9ab5d67b-64df-400b-af37-3db8191f2562" />
 
-## 自行打包（构建 SlotLock.exe）
+## Building the exe
 
-需要一台能上网的 Windows，任意 Python 3.8+：
+Any internet-connected Windows with Python 3.8+:
 
 ```bat
 pip install pyinstaller
@@ -118,18 +109,16 @@ pyinstaller --noconfirm --clean --onefile --noconsole --uac-admin ^
   --name SlotLock --add-data "web;web" server.py
 ```
 
-产物在 `dist\SlotLock.exe`（约 8 MB）。要点：
+Output: `dist\SlotLock.exe` (~8 MB). Notes:
 
-- `--uac-admin` 把 `requireAdministrator` 写进清单 → 双击必过 UAC，等同启动脚本的自提权；
-- `--add-data "web;web"` 把前端整体打进单文件，运行时从临时解包目录读取；
-  `config.json` 与日志则始终写在 **exe 所在目录**（可携带、可手改）；
-- 无控制台窗口，故运行日志落盘到 `logs\slotlock.log`；
-- 未做代码签名，浏览器/SmartScreen 首次下载可能提示"未知发布者"，属正常（本地双击不受影响）。
+- `--uac-admin` bakes `requireAdministrator` into the manifest → double-click always passes UAC, equivalent to the launcher script's self-elevation;
+- `--add-data "web;web"` embeds the frontend into the single file (extracted to a temp dir at runtime), while `config.json` and logs always live **next to the exe** (portable, hand-editable);
+- no console window, hence the log file at `logs\slotlock.log`;
+- the build is unsigned, so SmartScreen may show "unknown publisher" on first download — expected (local double-click is unaffected).
 
-## 限制与备注
+## Limits & notes
 
-- 必须管理员 + SeDebugPrivilege（启动脚本已自动处理）；否则对高完整性进程全部"拒绝访问"。
-- `llama.cpp` / Strata 本体**从未被修改**，全部分析均为只读；本软件只调用内核亲和 API，
-  不注入、不挂起、不写内存。
-- 拓扑自适应：若换机器（NUMA 与处理器组非 1:1），启动横幅会给出提示。
-- 调试接口：`POST /api/shutdown` 可远程关闭服务（仅绑定 127.0.0.1）。
+- Administrator + SeDebugPrivilege are required (handled automatically by the launcher/exe manifest); otherwise high-integrity processes all return "Access denied".
+- `llama.cpp` / Strata were **never modified** — all analysis was read-only. This tool only calls kernel affinity APIs: no injection, no suspension, no memory writes.
+- Topology-aware: on machines where NUMA ≠ processor group 1:1, the startup banner warns.
+- Debug API: `POST /api/shutdown` stops the server (bound to 127.0.0.1 only).
