@@ -89,6 +89,7 @@ Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.
 | `probe_topology.py` | 只读诊断：拓扑 + 任意 pid 的线程落位 |
 | `diag_affinity.py` / `diag_processmove.py` | 权限/进程组机制诊断（排查"拒绝访问"用） |
 | `restart-helper.bat` | 内部用的重启助手 |
+<img width="1718" height="982" alt="局部截取_20261212_093654" src="https://github.com/user-attachments/assets/9ab5d67b-64df-400b-af37-3db8191f2562" />
 
 ## 限制与备注
 
