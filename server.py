@@ -25,6 +25,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import socket as _socket
+import subprocess
 import sys
 import threading
 import time
@@ -304,7 +305,16 @@ def pin_process(pid, sock):
 # 配置
 # ----------------------------------------------------------------------------
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+# 路径三兄弟：
+#   脚本态   —— 配置与 web 资源都在脚本旁
+#   exe 态   —— 配置在 exe 旁（可携带、可编辑），web 资源在 PyInstaller 解包目录
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+    RES_DIR = getattr(sys, "_MEIPASS", HERE)
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    RES_DIR = HERE
 CONFIG_PATH = os.path.join(HERE, "config.json")
 
 DEFAULT_CONFIG = {
@@ -596,7 +606,7 @@ class Core:
 # HTTP / 静态资源
 # ----------------------------------------------------------------------------
 
-WEB_DIR = os.path.join(HERE, "web")
+WEB_DIR = os.path.join(RES_DIR, "web")
 MIME = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -695,15 +705,116 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ----------------------------------------------------------------------------
+# exe 形态辅助：文件日志 / 单实例 / 开机自启
+# ----------------------------------------------------------------------------
+
+_NO_WINDOW = 0x08000000  # schtasks 等子进程不弹黑窗
+
+
+def _setup_file_logging():
+    """无控制台（--noconsole / stdout 被剥离）时，把 print 重定向到 logs/slotlock.log。"""
+    try:
+        log_dir = os.path.join(HERE, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "slotlock.log")
+        if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+            with open(path, "rb") as f:  # 超 2MB 截旧留新
+                f.seek(-200 * 1024, os.SEEK_END)
+                tail = f.read()
+            with open(path, "wb") as f:
+                f.write(b"...(older log truncated)...\n" + tail)
+        fh = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+
+        class _Tee:
+            def write(self, s):
+                try:
+                    fh.write(s)
+                except Exception:  # noqa
+                    pass
+
+            def flush(self):
+                try:
+                    fh.flush()
+                except Exception:  # noqa
+                    pass
+
+        sys.stdout = sys.stderr = _Tee()
+    except Exception:  # noqa
+        class _Null:
+            def write(self, s):
+                pass
+
+            def flush(self):
+                pass
+
+        sys.stdout = sys.stderr = _Null()
+
+
+def acquire_singleton():
+    """单实例互斥。返回 False 表示已有一个 SlotLock 在跑。"""
+    try:
+        h = k32.CreateMutexW(None, False, "Global\\SlotLock.Singleton")
+        if not h:
+            h = k32.CreateMutexW(None, False, "Local\\SlotLock.Singleton")
+        if not h:
+            return True  # API 异常不拦启动
+        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:  # noqa
+        return True
+
+
+def manage_autostart(enable):
+    """开/关开机自启：计划任务（登录触发 + 最高权限，无 UAC 弹窗）。仅 exe 态有意义。"""
+    if not FROZEN:
+        print("[提示] --autostart 仅支持打包后的 SlotLock.exe（任务要指向 exe 本体）")
+        return 1
+    exe = os.path.abspath(sys.executable)
+    if enable:
+        cmd = ["schtasks", "/Create", "/F", "/TN", "SlotLock",
+               "/TR", '"{}" --no-browser'.format(exe), "/SC", "ONLOGON",
+               "/RL", "HIGHEST"]
+    else:
+        cmd = ["schtasks", "/Delete", "/TN", "SlotLock", "/F"]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       errors="replace", creationflags=_NO_WINDOW)
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    if out:
+        print(out)
+    if r.returncode == 0:
+        print("[OK] 开机自启已{}（任务名 SlotLock）".format("开启" if enable else "关闭"))
+    else:
+        print("[失败] schtasks 返回码 {}（需要管理员权限）".format(r.returncode))
+    return r.returncode
+
+
+# ----------------------------------------------------------------------------
 # main
 # ----------------------------------------------------------------------------
 
 def main():
     global core
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa
-        pass
+    if "--autostart" in sys.argv:
+        sys.exit(manage_autostart(True))
+    if "--no-autostart" in sys.argv:
+        sys.exit(manage_autostart(False))
+
+    if FROZEN or sys.stdout is None:
+        _setup_file_logging()
+    else:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa
+            pass
+
+    if not acquire_singleton():
+        # 已在运行：再双击 exe 不再起一份，直接把 UI 打开
+        print("[提示] SlotLock 已在运行，打开现有实例界面")
+        try:
+            webbrowser.open("http://127.0.0.1:{}/".format(
+                int(load_config().get("port", 8757))))
+        except Exception:  # noqa
+            pass
+        sys.exit(0)
 
     print("=" * 62)
     print(" 插槽控制器 Slot Lock — 双路 CPU 引擎插槽锁定")
@@ -748,6 +859,9 @@ def main():
     if srv is None:
         print("[错误] 没有可用端口")
         sys.exit(1)
+    if port != int(cfg.get("port", port)):
+        cfg["port"] = port
+        save_config(cfg)  # 记住实际端口，供“再次双击 exe = 打开 UI”使用
 
     url = f"http://127.0.0.1:{port}/"
     print(f"\nUI 已启动： {url}")

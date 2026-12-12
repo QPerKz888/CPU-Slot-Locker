@@ -24,10 +24,19 @@
 
 ## 快速使用
 
-1. 双击 `启动控制器.bat`（自动申请管理员，之后浏览器自动打开 `http://127.0.0.1:8757`）。
-2. 界面中每个引擎一张卡片，点 `CPU 0 / CPU 1` 即分配并立即应用；中间金色圆钮 = **一键对调**。
-3. 引擎未运行时显示"待启动"，被启动后 ≤1 秒自动接管钉核。
-4. 关闭黑色控制台窗口即停止。
+**方式一：SlotLock.exe（推荐，免装 Python）**
+
+1. 下载 Releases 里的 `SlotLock.exe`（或按文末"自行打包"自己构建），放到任意目录，双击 → UAC 确认 → 浏览器自动打开 `http://127.0.0.1:8757`。
+2. 它是独立后台进程：不依赖终端/IDE，关掉其它软件不会杀它；日志写在 exe 旁 `logs\slotlock.log`，配置持久化在 `config.json`。
+3. 运行中再次双击 exe = 直接重新打开 UI（单实例互斥，不会起第二份）。
+4. 开机自启（可选，登录触发 + 最高权限、无 UAC 弹窗）：命令行执行 `SlotLock.exe --autostart`；撤销用 `--no-autostart`。
+5. 停止：任务管理器结束 `SlotLock.exe`，或 UI 所在浏览器访问 `POST /api/shutdown`。
+
+**方式二：源码运行**
+
+双击 `启动控制器.bat`（需已安装 Python 3.8+，自动申请管理员）。关闭窗口即停止。
+
+**界面**：每个引擎一张卡片，点 `CPU 0 / CPU 1` 即分配并立即应用；中间金色圆钮 = **一键对调**。引擎未运行时显示"待启动"，被启动后 ≤1 秒自动接管钉核。
 
 ## 为什么任务管理器 / 引擎自身都"被拒绝"（根因）
 
@@ -83,13 +92,36 @@ Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.
 
 | 文件 | 用途 |
 |---|---|
-| `启动控制器.bat` | 自提权启动（找 Python → 起服务 → 开浏览器） |
+| `SlotLock.exe`（Releases 下载） | 单文件成品：免 Python，双击即用 |
+| `启动控制器.bat` | 源码方式的自提权启动（找 Python → 起服务 → 开浏览器） |
 | `server.py` | 全部后端（纯标准库 + ctypes，零 pip 依赖） |
 | `web/` | 前端（HTML/CSS + GSAP 3.12.7 本地化，无网络也能用） |
 | `probe_topology.py` | 只读诊断：拓扑 + 任意 pid 的线程落位 |
 | `diag_affinity.py` / `diag_processmove.py` | 权限/进程组机制诊断（排查"拒绝访问"用） |
 | `restart-helper.bat` | 内部用的重启助手 |
+| `logs\slotlock.log` | exe 形态的运行日志（自动生成，超 2MB 自动截旧留新） |
+
+实际控制台界面（双路 72 核，两引擎分别锁定 CPU1 / CPU0）：
+
 <img width="1718" height="982" alt="局部截取_20261212_093654" src="https://github.com/user-attachments/assets/9ab5d67b-64df-400b-af37-3db8191f2562" />
+
+## 自行打包（构建 SlotLock.exe）
+
+需要一台能上网的 Windows，任意 Python 3.8+：
+
+```bat
+pip install pyinstaller
+pyinstaller --noconfirm --clean --onefile --noconsole --uac-admin ^
+  --name SlotLock --add-data "web;web" server.py
+```
+
+产物在 `dist\SlotLock.exe`（约 8 MB）。要点：
+
+- `--uac-admin` 把 `requireAdministrator` 写进清单 → 双击必过 UAC，等同启动脚本的自提权；
+- `--add-data "web;web"` 把前端整体打进单文件，运行时从临时解包目录读取；
+  `config.json` 与日志则始终写在 **exe 所在目录**（可携带、可手改）；
+- 无控制台窗口，故运行日志落盘到 `logs\slotlock.log`；
+- 未做代码签名，浏览器/SmartScreen 首次下载可能提示"未知发布者"，属正常（本地双击不受影响）。
 
 ## 限制与备注
 
