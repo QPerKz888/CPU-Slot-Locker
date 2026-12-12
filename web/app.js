@@ -1,17 +1,10 @@
-/* 插槽控制器 前端 —— GSAP 驱动 */
+/* 插槽控制器 前端 —— GSAP 驱动 · i18n（zh/en/ru） */
 "use strict";
 
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 
 const ACCENTS = ["var(--cyan)", "var(--violet)", "var(--gold)"];
-const STATUS_TEXT = {
-  idle: "待启动",
-  watching: "已发现 · 未钉核",
-  pinned: "已锁定",
-  error: "钉核异常",
-  disabled: "已停用",
-};
 
 let state = null;
 let lastLogId = 0;
@@ -19,6 +12,15 @@ let failCount = 0;
 let cardStructKey = "";
 let socketStructKey = "";
 const pinnedFx = {};   // cpu -> tween，防止叠加
+
+/* 语言切换后：全部动态区域强制重绘 */
+function repaintAll() {
+  cardStructKey = "";      // 卡片重建（含"持续锁定"等文案）
+  socketStructKey = "";    // 插槽头重建
+  lastLogId = 0;           // 事件流全量重渲染（翻译历史条目）
+  $("#log").removeAttribute("data-init");
+  if (state) render(state);
+}
 
 async function post(url, body) {
   try {
@@ -48,8 +50,8 @@ function cardHTML(eng, idx) {
     </div>
     <div class="card-foot">
       <span class="threads" data-role="threads"></span>
-      <label class="mini"><input type="checkbox" class="eng-apply" data-role="apply" checked>持续锁定</label>
-      <button class="ghost" data-role="applynow">立即应用</button>
+      <label class="mini"><input type="checkbox" class="eng-apply" data-role="apply" checked>${esc(I18n.t("card_lock"))}</label>
+      <button class="ghost" data-role="applynow">${esc(I18n.t("apply_now"))}</button>
     </div>
   </div>`;
 }
@@ -91,10 +93,9 @@ function wireCard(card, eng) {
 }
 
 function updateCard(card, eng, prevEng) {
-  const idx = state.engines.findIndex((e) => e.id === eng.id);
   // 状态胶囊
   const pill = $("[data-role=pill]", card);
-  let ptext = STATUS_TEXT[eng.status] || eng.status;
+  let ptext = I18n.t("st_" + eng.status);
   if (eng.status === "pinned") ptext += " CPU" + eng.cpu;
   if (pill.textContent !== ptext) {
     pill.textContent = ptext;
@@ -122,18 +123,20 @@ function updateCard(card, eng, prevEng) {
     pids.dataset.sig = sig;
     pids.innerHTML = eng.pids.map((p) => {
       const cls = p.status === "error" ? " err" : "";
-      const mode = p.status === "pinned" ? (p.proc_group == null ? " ·T线" : " ·P定") : "";
-      const extra = p.status === "watching" ? "待钉核" :
+      const mode = p.status === "pinned"
+        ? " ·" + I18n.t(p.proc_group == null ? "mode_badge_t" : "mode_badge_p") : "";
+      const extra = p.status === "watching" ? I18n.t("pending") :
         p.drift ? `↻${p.drift}` : `${p.ok}/${p.total}${mode}`;
-      return `<span class="pidchip${cls}" title="${p.proc_group == null ? "线程级每秒重钉" : "进程已定组（最强）"}">pid <b>${p.pid}</b> · ${extra}</span>`;
-    }).join("") || `<span class="pidchip" style="opacity:.45">未运行 · 启动后自动接管</span>`;
+      const tip = I18n.t(p.proc_group == null ? "mode_t_title" : "mode_p_title");
+      return `<span class="pidchip${cls}" title="${esc(tip)}">pid <b>${p.pid}</b> · ${extra}</span>`;
+    }).join("") || `<span class="pidchip" style="opacity:.45">${esc(I18n.t("no_pid"))}</span>`;
     gsap.from($$(".pidchip", pids), { opacity: 0, y: 6, duration: .3, stagger: .06 });
   }
 
   // 线程计数 & 控件状态
   const t = eng.pids.reduce((a, p) => ({ ok: a.ok + p.ok, total: a.total + p.total }), { ok: 0, total: 0 });
   $("[data-role=threads]", card).innerHTML =
-    `线程 <b>${t.ok}</b>/<b>${t.total}</b> 已钉入 CPU${eng.cpu}`;
+    I18n.t("threads", { ok: t.ok, total: t.total, cpu: eng.cpu });
   const chk = $("[data-role=apply]", card);
   if (chk.checked !== eng.apply && document.activeElement !== chk) chk.checked = eng.apply;
 }
@@ -145,8 +148,8 @@ function buildSockets(sockets) {
   host.innerHTML = sockets.map((s) => `
     <div class="socket" id="sock-${s.cpu}" data-cpu="${s.cpu}">
       <div class="sock-head">
-        <b>物理 CPU ${s.cpu}</b>
-        <small>NUMA${s.cpu} · 处理器组${s.group} · ${s.cpus}核 · ${s.mask}</small>
+        <b>${esc(I18n.t("sock_cpu", { cpu: s.cpu }))}</b>
+        <small>${esc(I18n.t("sock_meta", { cpu: s.cpu, group: s.group, cpus: s.cpus, mask: s.mask }))}</small>
         <span class="sock-tags" data-role="tags"></span>
       </div>
       <div class="dots">${"<i></i>".repeat(s.cpus)}</div>
@@ -226,17 +229,17 @@ function renderLog() {
   while (ul.children.length > 200) ul.lastChild.remove();
 }
 function liHTML(l) {
-  return `<li class="${l.level}"><time>${l.t}</time>${esc(l.msg)}</li>`;
+  return `<li class="${l.level}"><time>${l.t}</time>${esc(I18n.logText(l))}</li>`;
 }
 
 /* ---------------- 设置 / 头部 ---------------- */
 
 function renderChrome() {
   const badge = $("#adminBadge");
-  badge.textContent = state.admin ? "管理员" : "普通权限";
+  badge.textContent = I18n.t(state.admin ? "admin" : "user");
   badge.classList.toggle("warn", !state.admin);
   $("#setNote").textContent =
-    state.admin ? "" : "提示：非管理员运行时，对高完整性进程钉核可能被拒绝";
+    state.admin ? "" : I18n.t("setnote_notadmin");
   const sel = $("#intervalSel");
   if (document.activeElement !== sel) sel.value = String(state.interval_ms);
   const chk = $("#applyExisting");
@@ -257,6 +260,7 @@ function render(d) {
   state = d;
   failCount = 0;
   $("#offline").hidden = true;
+  I18n.adoptServer(d.lang);
 
   const ck = d.engines.map((e) => e.id).join(",");
   if (ck !== cardStructKey) { cardStructKey = ck; buildCards(d.engines); }
@@ -305,12 +309,13 @@ function esc(s) {
 function getEng(st, id) { return st.engines.find((e) => e.id === id); }
 
 document.addEventListener("DOMContentLoaded", () => {
+  I18n.onChange = repaintAll;
+  I18n.init();
   $("#swapBtn").addEventListener("click", doSwap);
   $("#intervalSel").addEventListener("change", (e) =>
     post("/api/settings", { interval_ms: +e.target.value }));
   $("#applyExisting").addEventListener("change", (e) =>
     post("/api/settings", { apply_existing: e.currentTarget.checked }));
-  gsap.registerEffect ? null : null; // gsap 已就绪
   poll();
   setInterval(poll, 1200);
 });

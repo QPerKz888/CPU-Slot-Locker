@@ -320,6 +320,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 DEFAULT_CONFIG = {
     "port": 8757,
     "interval_ms": 1000,
+    "lang": "auto",  # auto=跟随浏览器；或 zh / en / ru
     # 对“软件启动前就已存在”的进程是否自动钉核。默认 False：
     # 只接管软件启动后新出现的进程（不打扰当前正在运行的 strata）。
     # UI 上的“对已运行进程应用”可随时打开。
@@ -376,15 +377,16 @@ class Core:
             self.rt[e["id"]] = {"pids": {}}
         self.admin = bool(shell32.IsUserAnAdmin())
 
-    # ---- 日志 ----
-    def log_add(self, msg, level="info"):
+    # ---- 日志（结构化：key + params，由前端 i18n 渲染） ----
+    def log_add(self, key, level="info", **params):
         with self.lock:
             self._log_id += 1
             self.log.append({
                 "id": self._log_id,
                 "t": time.strftime("%H:%M:%S"),
                 "level": level,
-                "msg": msg,
+                "key": key,
+                "params": params,
             })
 
     # ---- 钉核（对单 pid） ----
@@ -415,32 +417,32 @@ class Core:
         info["mode"] = "P" if res["proc_group"] == sock["group"] else "T"
         if res.get("fatal"):
             info["status"] = "error"
-            self.log_add(f"[{eng['label']}] pid {pid} 无法打开：{err_text(res['fatal'])}", "err")
+            self.log_add("pid_fatal", "err", label=eng["label"], pid=pid, err=res["fatal"])
             return info
         fail_core = sum(n for c, n in res["fails"].items() if c not in (6, 87))
         if res.get("proc_move_err"):
             if fail_core >= max(1, res["total"] // 2) or res["total"] == 0:
                 info["status"] = "error"
-                self.log_add(
-                    f"[{eng['label']}] pid {pid} 进程定组被拒（{err_text(res['proc_move_err'])}）"
-                    f"且线程钉核大面积失败", "err")
+                self.log_add("move_reject_hard", "err", label=eng["label"], pid=pid,
+                             err=res["proc_move_err"])
                 return info
             if not info.get("move_warned"):
                 info["move_warned"] = True
-                self.log_add(
-                    f"[{eng['label']}] pid {pid} 进程拒绝定组（线程横跨处理器组，Win32 限制）"
-                    "—— 已自动切换为线程级每秒重钉，效果等效", "warn")
+                self.log_add("move_reject_fallback", "warn", label=eng["label"], pid=pid)
         elif fail_core and fail_core >= max(1, res["total"] // 2):
             info["status"] = "error"
-            codes = "，".join(f"{err_text(c)}×{n}" for c, n in res["fails"].items())
-            self.log_add(f"[{eng['label']}] pid {pid} 钉核 {res['ok']}/{res['total']}，失败：{codes}", "warn")
+            self.log_add("pin_partial_fail", "warn", label=eng["label"], pid=pid,
+                         ok=res["ok"], total=res["total"],
+                         codes=[[c, n] for c, n in res["fails"].items()])
             return info
         if info.get("status") != "pinned" or reason in ("detect", "manual", "keep"):
             info["status"] = "pinned"
         if res["drift_before"] and reason == "keep":
-            self.log_add(f"[{eng['label']}] pid {pid} 纠正漂移 {res['drift_before']} 线程 → CPU{cpu}", "ok")
+            self.log_add("drift_fixed", "ok", label=eng["label"], pid=pid,
+                         drift=res["drift_before"], cpu=cpu)
         elif reason == "detect":
-            self.log_add(f"[{eng['label']}] 检测到新进程 pid {pid}，已钉 {res['ok']}/{res['total']} 线程 → CPU{cpu}", "ok")
+            self.log_add("pinned_new", "ok", label=eng["label"], pid=pid,
+                         ok=res["ok"], total=res["total"], cpu=cpu)
         return info
 
     # ---- 每 tick：发现 + 重钉 ----
@@ -458,7 +460,7 @@ class Core:
             # 移除已退出进程
             for pid in list(pids.keys()):
                 if pid not in matched:
-                    self.log_add(f"[{eng['label']}] pid {pid} 已退出", "info")
+                    self.log_add("pid_exited", "info", label=eng["label"], pid=pid)
                     del pids[pid]
             # 新出现的进程
             for pid in matched:
@@ -476,9 +478,7 @@ class Core:
                     if authorized:
                         self.apply_pid(eng, pid, info, "detect")
                     else:
-                        self.log_add(
-                            f"[{eng['label']}] 发现先于本软件运行的 pid {pid}，"
-                            "默认不接管（可在设置开启或点“立即应用”）", "info")
+                        self.log_add("pid_preexist", "info", label=eng["label"], pid=pid)
             # 对已知进程按策略重钉
             for pid in matched:
                 info = pids.get(pid)
@@ -501,7 +501,7 @@ class Core:
             try:
                 self.tick_once()
             except Exception as e:  # noqa  监控线程永不崩溃
-                self.log_add(f"监控异常：{e!r}", "err")
+                self.log_add("watch_err", "err", err=repr(e))
             dt = (time.time() - t0)
             wait = max(0.05, self.cfg["interval_ms"] / 1000.0 - dt)
             stop_evt.wait(wait)
@@ -537,8 +537,8 @@ class Core:
         for e, c in zip(engs, cpus):
             e["cpu"] = c
         save_config(self.cfg)
-        parts = "，".join("{}→CPU{}".format(e["label"], e["cpu"]) for e in engs)
-        self.log_add("一键对调：" + parts, "ok")
+        plan = ["{}→CPU{}".format(e["label"], e["cpu"]) for e in engs]
+        self.log_add("swap_done", "ok", plan=plan)
         for e in engs:
             self.force_apply(e)
         return True
@@ -549,7 +549,7 @@ class Core:
             return False
         e["cpu"] = int(cpu)
         save_config(self.cfg)
-        self.log_add(f"{e['label']} 分配 → CPU{cpu}", "info")
+        self.log_add("assigned", "info", label=e["label"], cpu=cpu)
         self.force_apply(e)
         return True
 
@@ -595,6 +595,7 @@ class Core:
                 "now": time.strftime("%H:%M:%S"),
                 "interval_ms": self.cfg["interval_ms"],
                 "apply_existing": bool(self.cfg.get("apply_existing", False)),
+                "lang": self.cfg.get("lang", "auto"),
                 "admin": self.admin,
                 "sockets": sockets,
                 "engines": engines,
@@ -677,15 +678,15 @@ class Handler(BaseHTTPRequestHandler):
                 with core.lock:
                     if "apply" in body:
                         e["apply"] = bool(body["apply"])
-                        core.log_add(
-                            f"{e['label']} 持续锁定已{'开启' if e['apply'] else '关闭'}", "info")
+                        core.log_add("engine_lock_on" if e["apply"] else "engine_lock_off",
+                                     "info", label=e["label"])
                     save_config(core.cfg)
                 if body.get("apply"):
                     core.force_apply(e)
                 return self._send(200, {"ok": True})
             if path == "/api/shutdown":
                 self._send(200, {"ok": True, "bye": True})
-                core.log_add("收到关闭指令，服务器退出", "info")
+                core.log_add("srv_shutdown", "info")
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             if path == "/api/settings":
@@ -694,9 +695,10 @@ class Handler(BaseHTTPRequestHandler):
                         core.cfg["interval_ms"] = max(200, min(10000, int(body["interval_ms"])))
                     if "apply_existing" in body:
                         core.cfg["apply_existing"] = bool(body["apply_existing"])
-                        core.log_add(
-                            f"已{'开启' if core.cfg['apply_existing'] else '关闭'}对已运行进程自动钉核",
-                            "info")
+                        core.log_add("apply_existing_on" if core.cfg["apply_existing"]
+                                     else "apply_existing_off", "info")
+                    if body.get("lang") in ("auto", "zh", "en", "ru"):
+                        core.cfg["lang"] = body["lang"]
                     save_config(core.cfg)
                 return self._send(200, {"ok": True})
             return self._send(404, {"error": "not found"})
@@ -834,15 +836,14 @@ def main():
     print(f"SeDebugPrivilege: {'已启用' if dbg else '不可用（非管理员？）'}")
 
     core = Core(cfg, sockets)
-    core.log_add(
-        f"SeDebugPrivilege {'已启用（可接管服务/SYSTEM 级进程）' if dbg else '不可用'}",
-        "ok" if dbg else "warn")
-    core.log_add(f"插槽控制器启动（{'管理员' if core.admin else '普通权限'}模式）",
+    core.log_add("dbg_ok" if dbg else "dbg_no", "ok" if dbg else "warn")
+    core.log_add("boot_admin" if core.admin else "boot_user",
                  "ok" if core.admin else "warn")
     if not core.admin:
-        core.log_add("当前非管理员运行：对以管理员启动的进程钉核可能被拒绝", "warn")
+        core.log_add("warn_notadmin", "warn")
     for e in cfg["engines"]:
-        core.log_add(f"{e['label']} 初始分配 CPU{e.get('cpu')}，监听 {', '.join(e['exe'])}", "info")
+        core.log_add("engine_init", "info", label=e["label"], cpu=e.get("cpu"),
+                     exes=", ".join(e["exe"]))
 
     stop_evt = threading.Event()
     threading.Thread(target=core.run, args=(stop_evt,), daemon=True).start()

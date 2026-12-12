@@ -267,3 +267,21 @@ footer code { color: #5b6d92; }
   .swap-wrap { min-width: 0; }
   .sockets { grid-template-columns: 1fr; }
 }
+
+/* ------- 语言切换 ------- */
+.langsw {
+  display: inline-flex; gap: 2px; padding: 3px;
+  border: 1px solid #232c44; border-radius: 999px; background: #101627;
+}
+.langsw button {
+  appearance: none; border: 0; background: transparent; cursor: pointer;
+  color: #5d6b8c; font-size: 12px; font-weight: 600; letter-spacing: .3px;
+  padding: 4px 10px; border-radius: 999px; transition: color .2s, background .2s;
+}
+.langsw button:hover { color: #a9b8dc; }
+.langsw button.on {
+  color: #0b101d; background: linear-gradient(135deg, var(--cyan), #7ee3d0);
+  box-shadow: 0 2px 10px rgba(80, 227, 194, .25);
+}
+.head-right { display: flex; align-items: center; gap: 10px; }
+.badge, .heartbeat { margin: 0; }

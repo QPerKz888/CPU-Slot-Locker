@@ -6,7 +6,8 @@
 > on Windows. This tool pins whole engines to a physical CPU (NUMA node = processor group)
 > by calling `SetProcessGroupAffinity` (kernelbase) on the live process — the kernel then
 > relocates all threads and unlocks per-thread group APIs, which we re-enforce every second.
-> Zero dependencies (Python stdlib + ctypes), web UI with GSAP. Win7+. Works on Intel & AMD.
+> Zero dependencies (Python stdlib + ctypes), web UI with GSAP, trilingual interface (中文/English/Русский).
+> Win7+. Works on Intel & AMD.
 
 双路 Xeon E5-2686 v4 ×2（72 逻辑核）实测可用。把 **Strata 引擎 / Unsloth llama 引擎**
 按整颗物理 CPU（插槽）分配与锁定，进程一出现即自动接管，运行期每秒重钉强制卡位。
@@ -37,6 +38,8 @@
 双击 `启动控制器.bat`（需已安装 Python 3.8+，自动申请管理员）。关闭窗口即停止。
 
 **界面**：每个引擎一张卡片，点 `CPU 0 / CPU 1` 即分配并立即应用；中间金色圆钮 = **一键对调**。引擎未运行时显示"待启动"，被启动后 ≤1 秒自动接管钉核。
+
+**界面语言**：右上角 中文 / EN / Рус 一键切换（含事件流历史条目的实时重译）；首次打开按浏览器语言自动选择，你的选择会同时记住在浏览器与 `config.json` 的 `lang` 字段（换浏览器也跟随）。
 
 ## 为什么任务管理器 / 引擎自身都"被拒绝"（根因）
 
@@ -95,7 +98,7 @@ Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.
 | `SlotLock.exe`（Releases 下载） | 单文件成品：免 Python，双击即用 |
 | `启动控制器.bat` | 源码方式的自提权启动（找 Python → 起服务 → 开浏览器） |
 | `server.py` | 全部后端（纯标准库 + ctypes，零 pip 依赖） |
-| `web/` | 前端（HTML/CSS + GSAP 3.12.7 本地化，无网络也能用） |
+| `web/` | 前端（HTML/CSS + GSAP 3.12.7 本地化 + `i18n.js` 中/英/俄三语字典，无网络也能用） |
 | `probe_topology.py` | 只读诊断：拓扑 + 任意 pid 的线程落位 |
 | `diag_affinity.py` / `diag_processmove.py` | 权限/进程组机制诊断（排查"拒绝访问"用） |
 | `restart-helper.bat` | 内部用的重启助手 |
