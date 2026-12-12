@@ -1,0 +1,765 @@
+# -*- coding: utf-8 -*-
+"""插槽控制器 (Slot Lock) — 双路 CPU 引擎插槽锁定器
+=====================================================
+
+零依赖（Python 3.8+ 标准库 + ctypes）的本地高权限工具：
+
+  * 自动发现拓扑：本机 72 逻辑核 = 2 个处理器组，组 0 = NUMA0(CPU0 插槽)，
+    组 1 = NUMA1(CPU1 插槽)。"分配给哪一个 CPU" 即 "把进程所有线程钉进哪个组"。
+  * 持续监控目标引擎进程（默认 strata.exe / llama-server.exe）。
+    进程一出现立刻钉核，并在运行期间每个 tick（默认 1s）重钉一次，
+    把漂移 / 新建线程强行卡回目标插槽。
+  * 关键 API 是 SetThreadGroupAffinity（线程组亲和）。
+    任务管理器的"设置相关性"走进程级 SetProcessAffinityMask，
+    对线程已横跨 >64 核处理器组的进程必然失败（表现为"拒绝访问"）；
+    llama.cpp 自身的 --cpu-mask 在 Windows 上同样不支持 >64 核
+    （见 .unsloth/llama.cpp: ggml_thread_apply_affinity "TODO: support > 64 CPUs"）。
+    线程组亲和是唯一能跨插槽移动线程的常规 API —— 这就是本工具的破解点。
+  * Web UI（GSAP 动效）：每个引擎选 CPU0/CPU1，中间一键对调。
+
+仅使用查询与亲和 API，绝不挂起 / 注入 / 杀死被监控进程。
+"""
+
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import socket as _socket
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ----------------------------------------------------------------------------
+# Win32 绑定
+# ----------------------------------------------------------------------------
+
+k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kb = ctypes.WinDLL("kernelbase", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+
+def enable_debug_privilege():
+    """启用 SeDebugPrivilege。
+    目标引擎（如以 SYSTEM / 服务令牌启动的 strata.exe）线程的 DACL 会拒绝
+    普通管理员句柄；启用调试特权后 OpenThread/OpenProcess 可绕过对象 DACL。
+    RtlAdjustPrivilege(Privilege=20=SE_DEBUG, Enable=TRUE, CurrentThread=FALSE)
+    """
+    prev = ctypes.c_bool()
+    try:
+        ntdll.RtlAdjustPrivilege.restype = ctypes.c_int
+        ntdll.RtlAdjustPrivilege.argtypes = [wt.DWORD, wt.BOOL, wt.BOOL,
+                                             ctypes.POINTER(ctypes.c_bool)]
+        return ntdll.RtlAdjustPrivilege(20, True, False, ctypes.byref(prev)) == 0
+    except Exception:  # noqa
+        return False
+
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+class GROUP_AFFINITY(ctypes.Structure):
+    _fields_ = [
+        ("Mask", ctypes.c_size_t),          # KAFFINITY（组内位掩码）
+        ("Group", wt.WORD),
+        ("Reserved", wt.WORD * 3),
+    ]
+
+
+class PROC_NUM(ctypes.Structure):
+    _fields_ = [
+        ("Group", wt.WORD),
+        ("Number", ctypes.c_ubyte),
+        ("Reserved", ctypes.c_ubyte),
+    ]
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", wt.LONG),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+class THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ThreadID", wt.DWORD),
+        ("th32OwnerProcessID", wt.DWORD),
+        ("tpBasePri", wt.LONG),
+        ("tpDeltaPri", wt.LONG),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
+TH32CS_SNAPPROCESS = 0x00000002
+TH32CS_SNAPTHREAD = 0x00000004
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SET_INFORMATION = 0x0200
+THREAD_QUERY_LIMITED_INFORMATION = 0x0008
+THREAD_SET_LIMITED_INFORMATION = 0x0004
+THREAD_SET_INFORMATION = 0x0020
+
+k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+k32.CloseHandle.restype = wt.BOOL
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.OpenProcess.restype = wt.HANDLE
+k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.OpenThread.restype = wt.HANDLE
+k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+k32.GetActiveProcessorGroupCount.restype = wt.WORD
+k32.GetActiveProcessorCount.restype = wt.DWORD
+k32.GetActiveProcessorCount.argtypes = [wt.WORD]
+k32.GetNumaProcessorNodeEx.restype = wt.BOOL
+k32.GetNumaProcessorNodeEx.argtypes = [ctypes.POINTER(PROC_NUM), ctypes.POINTER(wt.WORD)]
+k32.GetProcessGroupAffinity.restype = wt.BOOL
+k32.GetProcessGroupAffinity.argtypes = [wt.HANDLE, ctypes.POINTER(GROUP_AFFINITY)]
+k32.SetThreadGroupAffinity.restype = wt.BOOL
+k32.SetThreadGroupAffinity.argtypes = [wt.HANDLE, ctypes.POINTER(GROUP_AFFINITY)]
+# 真正的杀器：进程级处理器组迁移。live 进程可直接执行、可跨组、
+# 内核自动搬迁全部线程，且不要求目标是 group-aware 进程。
+# 注意它不在 kernel32 导出，必须从 kernelbase 取。
+kb.SetProcessGroupAffinity.restype = wt.BOOL
+kb.SetProcessGroupAffinity.argtypes = [wt.HANDLE, ctypes.POINTER(GROUP_AFFINITY)]
+k32.GetThreadGroupAffinity.restype = wt.BOOL
+k32.GetThreadGroupAffinity.argtypes = [wt.HANDLE, ctypes.POINTER(GROUP_AFFINITY)]
+k32.SetProcessAffinityMask.restype = wt.BOOL
+k32.SetProcessAffinityMask.argtypes = [wt.HANDLE, ctypes.c_size_t]
+
+ERR_TEXT = {
+    5: "拒绝访问（请以管理员身份运行，或目标完整性级别更高）",
+    87: "参数错误",
+    122: "进程横跨多个处理器组（正常现象，逐线程处理）",
+    193: "目标进程无效",
+}
+
+
+def err_text(code):
+    return ERR_TEXT.get(code, f"Win32 错误 {code}")
+
+
+# ----------------------------------------------------------------------------
+# 拓扑发现：NUMA 节点(=物理 CPU 插槽) -> (处理器组, 组内掩码)
+# ----------------------------------------------------------------------------
+
+def discover_sockets():
+    """返回 {cpu_id: {"group","mask","cpu_count","cross_group"}}。
+    本机等到 NUMA 节点与处理器组 1:1（组 0=CPU0，组 1=CPU1）。
+    若某节点横跨多组（异构机器），取覆盖最多的组并在日志中提示。"""
+    node_groups = {}  # node -> {group: [cpu_idx_in_group]}
+    ngroups = k32.GetActiveProcessorGroupCount()
+    for g in range(ngroups):
+        ncpu = k32.GetActiveProcessorCount(g)
+        for i in range(ncpu):
+            pn = PROC_NUM(Group=g, Number=i & 0xFF)
+            node = wt.WORD(0xFFFF)
+            if k32.GetNumaProcessorNodeEx(ctypes.byref(pn), ctypes.byref(node)):
+                node_groups.setdefault(node.value, {}).setdefault(g, []).append(i)
+            else:  # 查询失败则按组号视为节点（保守回退）
+                node_groups.setdefault(g, {}).setdefault(g, []).append(i)
+    sockets = {}
+    for node, groups in sorted(node_groups.items()):
+        g, cpus = max(groups.items(), key=lambda kv: len(kv[1]))
+        mask = 0
+        for c in cpus:
+            mask |= 1 << c
+        sockets[node] = {
+            "group": g,
+            "mask": mask,
+            "cpu_count": len(cpus),
+            "cross_group": len(groups) > 1,
+        }
+    return sockets
+
+
+# ----------------------------------------------------------------------------
+# 进程 / 线程枚举
+# ----------------------------------------------------------------------------
+
+def enum_processes():
+    out = []
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE:
+        return out
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if k32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                out.append((entry.th32ProcessID, entry.szExeFile))
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def enum_threads(pid):
+    out = []
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if not snap or snap == INVALID_HANDLE:
+        return out
+    try:
+        entry = THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(THREADENTRY32)
+        if k32.Thread32First(snap, ctypes.byref(entry)):
+            while True:
+                if entry.th32OwnerProcessID == pid:
+                    out.append(entry.th32ThreadID)
+                if not k32.Thread32Next(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+# ----------------------------------------------------------------------------
+# 钉核核心
+# ----------------------------------------------------------------------------
+
+def pin_process(pid, sock):
+    """把 pid 整体钉到 sock={"group","mask"}（=目标物理 CPU 插槽）。
+
+    两级机制（实测于本机 E5-2686 v4 ×2 / 72 逻辑核 / 双处理器组）：
+      1) SetProcessGroupAffinity —— 主通道。live 进程直接跨组搬迁，
+         内核自动把所有线程带到目标组；成功一次后进程被“定组”，
+         之后新建线程天然继承目标组。目标进程不需要 group-aware。
+      2) SetThreadGroupAffinity  —— 补刀。进程定组后线程组 API 即解锁，
+         清掉任何残留/漏网线程（这些 API 对未定组进程会一律
+         ERROR_ACCESS_DENIED —— 这正是任务管理器/llama.cpp 被“拒绝”的根源）。
+    只做亲和设置，不挂起 / 不写内存 / 不注入。"""
+    res = {"total": 0, "ok": 0, "drift_before": 0, "fails": {}, "proc_group": None,
+           "proc_moved": False, "proc_move_err": None, "proc_mask_err": None}
+    hproc = k32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION
+        | PROCESS_SET_INFORMATION, False, pid)
+    if not hproc:
+        code = ctypes.get_last_error()
+        res["fails"][code] = res["fails"].get(code, 0) + 1
+        res["fatal"] = code
+        return res
+    try:
+        ga = GROUP_AFFINITY()
+        if k32.GetProcessGroupAffinity(hproc, ctypes.byref(ga)):
+            res["proc_group"] = ga.Group
+
+        target = GROUP_AFFINITY(Mask=sock["mask"], Group=sock["group"])
+
+        # —— 主通道：进程级组迁移（幂等，可在每个 tick 重复调用） ——
+        if res["proc_group"] != sock["group"] or res["proc_group"] is None:
+            if kb.SetProcessGroupAffinity(hproc, ctypes.byref(target)):
+                res["proc_moved"] = True
+                res["proc_group"] = sock["group"]
+            else:
+                res["proc_move_err"] = ctypes.get_last_error()
+
+        # —— 进程 64 位亲和掩码（进程已定组时有效；失败无害） ——
+        if res["proc_group"] == sock["group"]:
+            if not k32.SetProcessAffinityMask(hproc, ctypes.c_size_t(sock["mask"])):
+                res["proc_mask_err"] = ctypes.get_last_error()
+
+        # —— 补刀：逐线程组亲和（QUERY_INFORMATION=0x40 才能读到真实组） ——
+        for tid in enum_threads(pid):
+            res["total"] += 1
+            h = k32.OpenThread(
+                THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION
+                | 0x0040, False, tid)
+            if not h:
+                code = ctypes.get_last_error()
+                res["fails"][code] = res["fails"].get(code, 0) + 1
+                continue
+            try:
+                cur = GROUP_AFFINITY()
+                got = k32.GetThreadGroupAffinity(h, ctypes.byref(cur))
+                if not (got and cur.Group == target.Group and cur.Mask == target.Mask):
+                    res["drift_before"] += 1
+                    if k32.SetThreadGroupAffinity(h, ctypes.byref(target)):
+                        res["ok"] += 1
+                    else:
+                        code = ctypes.get_last_error()
+                        res["fails"][code] = res["fails"].get(code, 0) + 1
+                else:
+                    res["ok"] += 1  # 已在目标组，无需写
+            finally:
+                k32.CloseHandle(h)
+    finally:
+        k32.CloseHandle(hproc)
+    return res
+
+
+# ----------------------------------------------------------------------------
+# 配置
+# ----------------------------------------------------------------------------
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+
+DEFAULT_CONFIG = {
+    "port": 8757,
+    "interval_ms": 1000,
+    # 对“软件启动前就已存在”的进程是否自动钉核。默认 False：
+    # 只接管软件启动后新出现的进程（不打扰当前正在运行的 strata）。
+    # UI 上的“对已运行进程应用”可随时打开。
+    "apply_existing": False,
+    "engines": [
+        {"id": "strata", "label": "Strata 引擎", "exe": ["strata.exe"],
+         "cpu": 1, "apply": True},
+        {"id": "llama", "label": "Llama 引擎", "exe": ["llama-server.exe"],
+         "cpu": 0, "apply": True},
+    ],
+}
+
+
+def load_config():
+    cfg = None
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:  # noqa
+            print(f"[警告] config.json 解析失败（{e}），使用默认配置")
+    if not cfg or not cfg.get("engines"):
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        save_config(cfg)
+    # 补全缺省字段
+    for k, v in DEFAULT_CONFIG.items():
+        cfg.setdefault(k, json.loads(json.dumps(v)))
+    return cfg
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# ----------------------------------------------------------------------------
+# 核心状态 + 监控线程
+# ----------------------------------------------------------------------------
+
+class Core:
+    def __init__(self, cfg, sockets):
+        self.cfg = cfg
+        self.sockets = sockets
+        self.lock = threading.RLock()
+        self.tick = 0
+        self.started = time.time()
+        self.log = deque(maxlen=220)
+        self._log_id = 0
+        # 运行时：engine_id -> {"pids": {pid: {...}}, ...}
+        self.rt = {}
+        for e in cfg["engines"]:
+            self.rt[e["id"]] = {"pids": {}}
+        self.admin = bool(shell32.IsUserAnAdmin())
+
+    # ---- 日志 ----
+    def log_add(self, msg, level="info"):
+        with self.lock:
+            self._log_id += 1
+            self.log.append({
+                "id": self._log_id,
+                "t": time.strftime("%H:%M:%S"),
+                "level": level,
+                "msg": msg,
+            })
+
+    # ---- 钉核（对单 pid） ----
+    def _engine_cpu(self, eng):
+        cpu = eng.get("cpu")
+        if cpu not in self.sockets:
+            cpu = next(iter(self.sockets))
+        return cpu, self.sockets[cpu]
+
+    def apply_pid(self, eng, pid, info, reason):
+        cpu, sock = self._engine_cpu(eng)
+        res = pin_process(pid, sock)
+        info.update({
+            "total": res["total"], "ok": res["ok"],
+            "drift_before": res["drift_before"],
+            "fails": res["fails"], "proc_group": res["proc_group"],
+            "proc_moved": res["proc_moved"],
+            "proc_move_err": res["proc_move_err"],
+            "proc_mask_err": res["proc_mask_err"],
+            "fatal": res.get("fatal"),
+            "last": time.time(), "last_reason": reason,
+        })
+        # 结果分级：
+        #   - 进程定组成功            -> 模式 P（最强，新线程自动继承）
+        #   - 进程拒绝定组(如已横跨组) -> 模式 T：线程级每秒重钉，效果等效
+        #   - 只有零星线程失败(6/87 竞态) -> 忽略
+        #   - 半数以上线程失败        -> 真错误
+        info["mode"] = "P" if res["proc_group"] == sock["group"] else "T"
+        if res.get("fatal"):
+            info["status"] = "error"
+            self.log_add(f"[{eng['label']}] pid {pid} 无法打开：{err_text(res['fatal'])}", "err")
+            return info
+        fail_core = sum(n for c, n in res["fails"].items() if c not in (6, 87))
+        if res.get("proc_move_err"):
+            if fail_core >= max(1, res["total"] // 2) or res["total"] == 0:
+                info["status"] = "error"
+                self.log_add(
+                    f"[{eng['label']}] pid {pid} 进程定组被拒（{err_text(res['proc_move_err'])}）"
+                    f"且线程钉核大面积失败", "err")
+                return info
+            if not info.get("move_warned"):
+                info["move_warned"] = True
+                self.log_add(
+                    f"[{eng['label']}] pid {pid} 进程拒绝定组（线程横跨处理器组，Win32 限制）"
+                    "—— 已自动切换为线程级每秒重钉，效果等效", "warn")
+        elif fail_core and fail_core >= max(1, res["total"] // 2):
+            info["status"] = "error"
+            codes = "，".join(f"{err_text(c)}×{n}" for c, n in res["fails"].items())
+            self.log_add(f"[{eng['label']}] pid {pid} 钉核 {res['ok']}/{res['total']}，失败：{codes}", "warn")
+            return info
+        if info.get("status") != "pinned" or reason in ("detect", "manual", "keep"):
+            info["status"] = "pinned"
+        if res["drift_before"] and reason == "keep":
+            self.log_add(f"[{eng['label']}] pid {pid} 纠正漂移 {res['drift_before']} 线程 → CPU{cpu}", "ok")
+        elif reason == "detect":
+            self.log_add(f"[{eng['label']}] 检测到新进程 pid {pid}，已钉 {res['ok']}/{res['total']} 线程 → CPU{cpu}", "ok")
+        return info
+
+    # ---- 每 tick：发现 + 重钉 ----
+    def tick_once(self):
+        self.tick += 1
+        procs = enum_processes()
+        now = time.time()
+        with self.lock:
+            engines = list(self.cfg["engines"])
+        for eng in engines:
+            names = {n.lower() for n in eng.get("exe", [])}
+            matched = [pid for pid, name in procs if name.lower() in names]
+            rt = self.rt[eng["id"]]
+            pids = rt["pids"]
+            # 移除已退出进程
+            for pid in list(pids.keys()):
+                if pid not in matched:
+                    self.log_add(f"[{eng['label']}] pid {pid} 已退出", "info")
+                    del pids[pid]
+            # 新出现的进程
+            for pid in matched:
+                if pid not in pids:
+                    # 首个 tick 看到 = 软件启动前就存在；之后的 tick 才可能是新进程
+                    after_start = self.tick > 1
+                    pids[pid] = {
+                        "pid": pid, "seen_at": now, "after_start": after_start,
+                        "force": False, "status": "watching",
+                        "total": 0, "ok": 0, "drift_before": 0, "fails": {},
+                    }
+                    info = pids[pid]
+                    authorized = eng.get("apply", True) and (
+                        after_start or self.cfg.get("apply_existing", False))
+                    if authorized:
+                        self.apply_pid(eng, pid, info, "detect")
+                    else:
+                        self.log_add(
+                            f"[{eng['label']}] 发现先于本软件运行的 pid {pid}，"
+                            "默认不接管（可在设置开启或点“立即应用”）", "info")
+            # 对已知进程按策略重钉
+            for pid in matched:
+                info = pids.get(pid)
+                if info is None:
+                    continue
+                if info.get("status") == "watching" and not (
+                        eng.get("apply", True) and (
+                            self.cfg.get("apply_existing", False)
+                            or info["after_start"] or info["force"])):
+                    continue  # 未授权被动钉核（软件启动前就存在的进程）
+                if not eng.get("apply", True) and not info["force"]:
+                    continue
+                if info.get("status") == "error" and time.time() - info.get("last", 0) < 3:
+                    continue  # 出错退避 3s，避免刷屏
+                self.apply_pid(eng, pid, info, "keep")
+
+    def run(self, stop_evt):
+        while not stop_evt.is_set():
+            t0 = time.time()
+            try:
+                self.tick_once()
+            except Exception as e:  # noqa  监控线程永不崩溃
+                self.log_add(f"监控异常：{e!r}", "err")
+            dt = (time.time() - t0)
+            wait = max(0.05, self.cfg["interval_ms"] / 1000.0 - dt)
+            stop_evt.wait(wait)
+
+    # ---- 供 API 调用 ----
+    def engine_by_id(self, eid):
+        for e in self.cfg["engines"]:
+            if e["id"] == eid:
+                return e
+        return None
+
+    def force_apply(self, eng):
+        """立即对当前匹配的所有进程钉核（用户显式操作，无视 apply_existing）。"""
+        names = {n.lower() for n in eng.get("exe", [])}
+        matched = [pid for pid, name in enum_processes() if name.lower() in names]
+        rt = self.rt[eng["id"]]
+        for pid in matched:
+            info = rt["pids"].setdefault(pid, {
+                "pid": pid, "seen_at": time.time(), "after_start": False,
+                "force": True, "status": "watching", "total": 0, "ok": 0,
+                "drift_before": 0, "fails": {},
+            })
+            info["force"] = True
+            self.apply_pid(eng, pid, info, "manual")
+        return matched
+
+    def swap(self):
+        engs = [e for e in self.cfg["engines"]]
+        if len(engs) < 2:
+            return False
+        cpus = [e.get("cpu") for e in engs]
+        cpus = cpus[1:] + cpus[:1]  # 两台时对调；多于两台时轮转
+        for e, c in zip(engs, cpus):
+            e["cpu"] = c
+        save_config(self.cfg)
+        parts = "，".join("{}→CPU{}".format(e["label"], e["cpu"]) for e in engs)
+        self.log_add("一键对调：" + parts, "ok")
+        for e in engs:
+            self.force_apply(e)
+        return True
+
+    def assign(self, eid, cpu):
+        e = self.engine_by_id(eid)
+        if e is None or cpu not in self.sockets:
+            return False
+        e["cpu"] = int(cpu)
+        save_config(self.cfg)
+        self.log_add(f"{e['label']} 分配 → CPU{cpu}", "info")
+        self.force_apply(e)
+        return True
+
+    # ---- 状态快照 ----
+    def state(self):
+        with self.lock:
+            engines = []
+            for e in self.cfg["engines"]:
+                rt = self.rt[e["id"]]
+                pids = []
+                for info in rt["pids"].values():
+                    pids.append({
+                        "pid": info["pid"],
+                        "total": info.get("total", 0),
+                        "ok": info.get("ok", 0),
+                        "drift": info.get("drift_before", 0),
+                        "proc_group": info.get("proc_group"),
+                        "fails": {str(k): v for k, v in info.get("fails", {}).items()},
+                        "status": info.get("status", "watching"),
+                        "fatal": info.get("fatal"),
+                    })
+                if not pids:
+                    status = "idle"          # 待启动
+                elif not e.get("apply", True):
+                    status = "disabled"
+                elif any(p["status"] == "error" for p in pids):
+                    status = "error"
+                elif all(p["status"] == "pinned" for p in pids):
+                    status = "pinned"
+                else:
+                    status = "watching"     # 已发现但还没被授权钉核
+                engines.append({
+                    "id": e["id"], "label": e["label"], "exe": e["exe"],
+                    "cpu": e.get("cpu"), "apply": e.get("apply", True),
+                    "status": status, "pids": pids,
+                })
+            sockets = [{
+                "cpu": cid, "group": s["group"],
+                "mask": f"0x{s['mask']:X}", "cpus": s["cpu_count"],
+            } for cid, s in sorted(self.sockets.items())]
+            return {
+                "tick": self.tick,
+                "now": time.strftime("%H:%M:%S"),
+                "interval_ms": self.cfg["interval_ms"],
+                "apply_existing": bool(self.cfg.get("apply_existing", False)),
+                "admin": self.admin,
+                "sockets": sockets,
+                "engines": engines,
+                "log": list(self.log)[-80:],
+            }
+
+
+# ----------------------------------------------------------------------------
+# HTTP / 静态资源
+# ----------------------------------------------------------------------------
+
+WEB_DIR = os.path.join(HERE, "web")
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+core: Core = None  # main() 中注入
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # 静音访问日志
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _static(self, path):
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        full = os.path.normpath(os.path.join(WEB_DIR, rel))
+        if not full.startswith(WEB_DIR) or not os.path.isfile(full):
+            return self._send(404, {"error": "not found"})
+        ext = os.path.splitext(full)[1].lower()
+        with open(full, "rb") as f:
+            return self._send(200, f.read(), MIME.get(ext, "application/octet-stream"))
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/state":
+            return self._send(200, core.state())
+        return self._static(path)
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:  # noqa
+            body = {}
+        path = self.path.split("?", 1)[0]
+        try:
+            if path == "/api/assign":
+                ok = core.assign(str(body.get("id")), body.get("cpu"))
+                return self._send(200 if ok else 400, {"ok": bool(ok)})
+            if path == "/api/swap":
+                ok = core.swap()
+                return self._send(200 if ok else 400, {"ok": bool(ok)})
+            if path == "/api/apply":
+                eid = body.get("id")
+                engs = ([core.engine_by_id(eid)] if eid else core.cfg["engines"])
+                for e in engs:
+                    if e:
+                        core.force_apply(e)
+                return self._send(200, {"ok": True})
+            if path == "/api/engine":
+                e = core.engine_by_id(str(body.get("id")))
+                if e is None:
+                    return self._send(400, {"ok": False, "error": "engine not found"})
+                with core.lock:
+                    if "apply" in body:
+                        e["apply"] = bool(body["apply"])
+                        core.log_add(
+                            f"{e['label']} 持续锁定已{'开启' if e['apply'] else '关闭'}", "info")
+                    save_config(core.cfg)
+                if body.get("apply"):
+                    core.force_apply(e)
+                return self._send(200, {"ok": True})
+            if path == "/api/shutdown":
+                self._send(200, {"ok": True, "bye": True})
+                core.log_add("收到关闭指令，服务器退出", "info")
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if path == "/api/settings":
+                with core.lock:
+                    if "interval_ms" in body:
+                        core.cfg["interval_ms"] = max(200, min(10000, int(body["interval_ms"])))
+                    if "apply_existing" in body:
+                        core.cfg["apply_existing"] = bool(body["apply_existing"])
+                        core.log_add(
+                            f"已{'开启' if core.cfg['apply_existing'] else '关闭'}对已运行进程自动钉核",
+                            "info")
+                    save_config(core.cfg)
+                return self._send(200, {"ok": True})
+            return self._send(404, {"error": "not found"})
+        except Exception as e:  # noqa
+            return self._send(500, {"ok": False, "error": repr(e)})
+
+
+# ----------------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------------
+
+def main():
+    global core
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa
+        pass
+
+    print("=" * 62)
+    print(" 插槽控制器 Slot Lock — 双路 CPU 引擎插槽锁定")
+    print("=" * 62)
+
+    cfg = load_config()
+    sockets = discover_sockets()
+    print("拓扑：")
+    for cid, s in sorted(sockets.items()):
+        tag = "（横跨多组，仅主组）" if s["cross_group"] else ""
+        print(f"  CPU{cid} (NUMA{cid}) -> 处理器组 {s['group']}，"
+              f"{s['cpu_count']} 逻辑核，掩码 0x{s['mask']:X} {tag}")
+    if len(sockets) < 2:
+        print("[警告] 未检测到双插槽拓扑！本工具预期 2 个 NUMA 节点。")
+
+    dbg = enable_debug_privilege()
+    print(f"SeDebugPrivilege: {'已启用' if dbg else '不可用（非管理员？）'}")
+
+    core = Core(cfg, sockets)
+    core.log_add(
+        f"SeDebugPrivilege {'已启用（可接管服务/SYSTEM 级进程）' if dbg else '不可用'}",
+        "ok" if dbg else "warn")
+    core.log_add(f"插槽控制器启动（{'管理员' if core.admin else '普通权限'}模式）",
+                 "ok" if core.admin else "warn")
+    if not core.admin:
+        core.log_add("当前非管理员运行：对以管理员启动的进程钉核可能被拒绝", "warn")
+    for e in cfg["engines"]:
+        core.log_add(f"{e['label']} 初始分配 CPU{e.get('cpu')}，监听 {', '.join(e['exe'])}", "info")
+
+    stop_evt = threading.Event()
+    threading.Thread(target=core.run, args=(stop_evt,), daemon=True).start()
+
+    port = int(cfg.get("port", 8757))
+    srv = None
+    for p in range(port, port + 20):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+            port = p
+            break
+        except OSError:
+            continue
+    if srv is None:
+        print("[错误] 没有可用端口")
+        sys.exit(1)
+
+    url = f"http://127.0.0.1:{port}/"
+    print(f"\nUI 已启动： {url}")
+    print(f"  · 重钉间隔 {cfg['interval_ms']} ms   · Ctrl+C 退出\n")
+    if "--no-browser" not in sys.argv:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        stop_evt.set()
+        print("\n已退出。")
+
+
+if __name__ == "__main__":
+    main()

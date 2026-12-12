@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>插槽控制器 · Slot Lock</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>◧</text></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+
+<header>
+  <div class="brand">
+    <div class="logo">◧</div>
+    <div>
+      <h1>插槽控制器</h1>
+      <span class="sub">双路 CPU · 引擎插槽锁定 · 每秒重钉</span>
+    </div>
+  </div>
+  <div class="head-right">
+    <div id="adminBadge" class="badge" title="以管理员身份运行可确保对一切进程钉核">管理员</div>
+    <div id="hb" class="heartbeat" title="监控心跳"><i></i><span>监控中</span></div>
+  </div>
+</header>
+
+<div id="offline" class="offline" hidden>与后端失联 —— 请确认以管理员重新运行 启动控制器.bat</div>
+
+<main>
+  <!-- 两条插槽轨道 + 中间对调按钮 -->
+  <section class="lane" id="lane">
+    <!-- 引擎卡片由 JS 渲染 -->
+    <div class="swap-wrap">
+      <button id="swapBtn" title="一键调换两个引擎的 CPU 分配（立即生效）">
+        <svg viewBox="0 0 48 48" width="34" height="34">
+          <path d="M10 16h22l-6-6 2.4-2.4L40 20 28.4 32.4 26 30l6-6H10z" transform="translate(0,2)"/>
+          <path d="M38 40H16l6 6-2.4 2.4L8 36l11.6-11.6L22 26.8 16 32h22z" transform="translate(0,-2)"/>
+        </svg>
+        <em>一键对调</em>
+      </button>
+    </div>
+  </section>
+
+  <!-- 两颗物理 CPU 的落位视图 -->
+  <section class="sockets" id="sockets"></section>
+
+  <!-- 设置 -->
+  <section class="settings">
+    <label class="set-item">重钉间隔
+      <select id="intervalSel">
+        <option value="250">0.25 秒</option>
+        <option value="500">0.5 秒</option>
+        <option value="1000" selected>1 秒</option>
+        <option value="2000">2 秒</option>
+      </select>
+    </label>
+    <label class="set-item check">
+      <input type="checkbox" id="applyExisting">
+      对软件启动前已在运行的进程也自动钉核
+    </label>
+    <div class="set-note" id="setNote"></div>
+  </section>
+
+  <!-- 事件流 -->
+  <section class="logwrap">
+    <h3>事件流</h3>
+    <ul id="log"></ul>
+  </section>
+</main>
+
+<footer>
+  原理：线程组亲和 <code>SetThreadGroupAffinity</code> 跨处理器组移动线程 ——
+  任务管理器与 llama.cpp 内置 <code>--cpu-mask</code> 均受 64 核单组限制，无法在本机（72 核双组）工作。
+</footer>
+
+<script src="/gsap.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

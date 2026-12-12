@@ -1,0 +1,16 @@
+# 本机运行时生成
+config.json
+*.tmp
+__pycache__/
+*.pyc
+
+# 诊断输出
+diag_result.txt
+diag_move_result.txt
+
+# 本机一次性工具（不进仓库）
+授权并推送.bat
+
+# 编辑器
+.vscode/
+.idea/
