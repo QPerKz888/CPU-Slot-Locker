@@ -19,6 +19,10 @@
     </div>
   </div>
   <div class="head-right">
+    <label id="lockWrap" class="locksw" data-i18n-title="lock_title" title="钉核总闸：关闭后一切钉核立即暂停（含手动应用），是引擎启动异常时的逃生开关">
+      <input type="checkbox" id="lockSwitch" checked>
+      <span data-i18n="lock_master">钉核总闸</span>
+    </label>
     <div id="langSw" class="langsw" data-i18n-title="lang_title" title="界面语言">
       <button data-lang="zh">中文</button><button data-lang="en">EN</button><button data-lang="ru">Рус</button>
     </div>
@@ -28,6 +32,7 @@
 </header>
 
 <div id="offline" class="offline" hidden data-i18n="offline">与后端失联 —— 请以管理员身份重新运行 SlotLock</div>
+<div id="pausedBar" class="pausedbar" hidden>⏸ <span data-i18n-html="paused_bar">钉核总闸已关闭 —— 引擎不再被钉核（手动“立即应用”同样被拦下）。拨回开关或运行 <code>SlotLock.exe --resume</code> 恢复。</span></div>
 
 <main>
   <!-- 两条插槽轨道 + 中间对调按钮 -->
@@ -56,6 +61,16 @@
         <option value="1000" selected>1 秒</option>
         <option value="2000">2 秒</option>
       </select>
+    </label>
+    <label class="set-item"><span data-i18n="grace">启动宽限</span>
+      <select id="graceSel" data-i18n-title="grace_title" title="引擎新进程出现后延迟多久再钉核；个别引擎启动期对亲和敏感时调大">
+        <option value="0">0</option>
+        <option value="1000">1000</option>
+        <option value="2000">2000</option>
+        <option value="5000">5000</option>
+        <option value="10000">10000</option>
+      </select>
+      <small class="unit" data-i18n="ms">毫秒</small>
     </label>
     <label class="set-item check">
       <input type="checkbox" id="applyExisting">

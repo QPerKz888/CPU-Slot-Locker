@@ -34,7 +34,8 @@ Yes — it is a flaw of the **Windows processor-group mechanism itself, independ
 2. It runs as a standalone background process: no terminal/IDE dependency; logs go to `logs\slotlock.log` next to the exe, settings persist in `config.json`.
 3. Double-clicking again while running = just re-open the UI (single-instance mutex; a second copy never starts).
 4. Autostart at logon (optional, runs with highest privileges, no UAC prompt): `SlotLock.exe --autostart`; undo with `--no-autostart`.
-5. Stop: kill `SlotLock.exe` in Task Manager, or send `POST /api/shutdown`.
+5. Emergency stop: `SlotLock.exe --pause` instantly halts **all** pinning (manual "Apply now" included) — the escape hatch if locking ever interferes with an engine's startup. Restore with `SlotLock.exe --resume` or the "Master lock" switch in the UI.
+6. Stop: kill `SlotLock.exe` in Task Manager, or send `POST /api/shutdown`.
 
 **Option 2: from source**
 
@@ -43,6 +44,20 @@ Double-click `启动控制器.bat` (requires Python 3.8+; elevation is requested
 **UI**: one card per engine — click `CPU 0 / CPU 1` to assign and apply instantly; the golden center button = **one-click swap**. An engine that isn't running shows "Idle" and gets taken over ≤1 s after it starts.
 
 **Interface language**: top-right 中文 / EN / Рус switcher (history entries in the event stream are re-translated live). First run follows the browser language; your choice is remembered both in the browser and in `config.json` (`lang`), so other browsers follow too. Built-in engine display names localize as well (`Strata 引擎 / Strata Engine / Движок Strata`); a custom `label` set in `config.json` is shown verbatim in every language.
+
+## GPU affinity (NVIDIA)
+
+On dual-socket boxes the #1 silent slowdown is an engine pinned to CPU0 while its assigned GPUs hang off CPU1 (or span both sockets): every token crosses the inter-socket CPU bus (UPI/QPI). Slot Lock reads NVIDIA GPUs via `nvidia-smi` (`--query-gpu` + `--query-compute-apps`), finds which socket each GPU sits on, and shows a chip on each engine card:
+
+- ✓ green — the engine's GPUs are on its pinned socket;
+- ⚠ amber — GPUs are on the other socket → one click **Adopt** moves the engine to the GPU side;
+- ⚠ amber — the engine's GPUs span *both* sockets → exactly the "GPU selection straddles CPU0+CPU1" scenario: the chip tells you to consolidate the model onto GPUs of one side.
+
+Socket attribution method: each PCI device's `DEVPKEY_Device_LocationPaths` starts with `PCIROOT(<base>)`, i.e. its PCIe root complex bus window; windows sorted ascending map to NUMA nodes sorted ascending (x86 firmware assigns bus windows in `_PXM`/socket order — verified on this board: `PCIROOT(0)`↔NUMA0, `PCIROOT(80)`↔NUMA1). It is advisory heuristics, clearly labelled in the UI tooltip. No NVIDIA driver / no NVIDIA GPUs → the chips silently disappear (zero overhead).
+
+## Master lock switch (escape hatch)
+
+Rare but real: some engines are sensitive to affinity changes during initialization and may fail to start while being pinned. The header **Master lock** checkbox (UI) or `SlotLock.exe --pause` / `--resume` (CLI) freezes *every* pinning action instantly — watcher, re-pin ticks and manual Apply alike — while the UI keeps monitoring normally. Additionally `startup_grace_ms` delays the first pin of a freshly seen process (default 0; e.g. 2000 lets CUDA/thread pools finish init first).
 
 ## Why Task Manager / the engine itself get "Access denied" (root cause)
 
@@ -75,6 +90,8 @@ Process mode badge: `·P` = process confined (strongest); `·T` = process refuse
 | Field | Description |
 |---|---|
 | `interval_ms` | Re-pin period (default 1000; UI allows 250–10000) |
+| `locked` | Master switch for everything pinning (false = nothing is pinned, manual Apply included; UI checkbox or `--pause`/`--resume`) |
+| `startup_grace_ms` | Delay before the first pin of a freshly seen process (default 0; set 2000–10000 if an engine dislikes affinity changes during startup) |
 | `apply_existing` | Also take over processes that existed before the app started (default false, avoids surprises) |
 | `lang` | UI language `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | Process names to watch (currently `strata.exe`, `llama-server.exe`) |

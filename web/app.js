@@ -43,6 +43,7 @@ function cardHTML(eng, idx) {
       <div class="pill" data-role="pill"></div>
     </div>
     <div class="pids" data-role="pids"></div>
+    <div class="gpuhint" data-role="gpu" hidden></div>
     <div class="seg" data-role="seg">
       <div class="seg-ind"></div>
       <button data-cpu="0">CPU 0</button>
@@ -88,6 +89,13 @@ function wireCard(card, eng) {
   });
   $("[data-role=apply]", card).addEventListener("change", (e) => {
     post("/api/engine", { id: eng.id, apply: e.currentTarget.checked });
+    refreshSoon();
+  });
+  // GPU 建议“采纳”按钮：chip 内容随检测重建，用事件委托挂一次即可
+  card.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-role=gpuadopt]");
+    if (!b) return;
+    post("/api/assign", { id: eng.id, cpu: +b.dataset.cpu });
     refreshSoon();
   });
 }
@@ -139,6 +147,36 @@ function updateCard(card, eng, prevEng) {
     I18n.t("threads", { ok: t.ok, total: t.total, cpu: eng.cpu });
   const chk = $("[data-role=apply]", card);
   if (chk.checked !== eng.apply && document.activeElement !== chk) chk.checked = eng.apply;
+
+  // GPU↔插槽匹配建议（服务端 NVIDIA 探测，5s 节流；非 N 卡/未知时不出现）
+  const hint = $("[data-role=gpu]", card);
+  const adv = state.gpu && state.gpu.advice ? state.gpu.advice[eng.id] : null;
+  const gsig = adv ? JSON.stringify(adv) + "|" + eng.cpu : "";
+  if (hint.dataset.sig !== gsig) {
+    hint.dataset.sig = gsig;
+    hint.title = adv ? I18n.t("gpu_sub") : "";
+    if (!adv) {
+      hint.hidden = true; hint.className = "gpuhint"; hint.innerHTML = "";
+    } else if (adv.span) {
+      hint.hidden = false; hint.className = "gpuhint warn";
+      hint.innerHTML = esc(I18n.t("gpu_span", {
+        gpus: adv.gpus.map((g) => g.name + "@" + g.bus).join(", "),
+      }));
+      gsap.from(hint, { opacity: 0, y: 5, duration: .5 });
+    } else if (adv.suggest != null && adv.mismatch) {
+      hint.hidden = false; hint.className = "gpuhint warn";
+      hint.innerHTML =
+        esc(I18n.t("gpu_warn", { suggest: adv.suggest, current: eng.cpu })) +
+        ` <button data-role="gpuadopt" data-cpu="${adv.suggest}">` +
+        esc(I18n.t("gpu_adopt")) + "</button>";
+      gsap.from(hint, { opacity: 0, y: 5, duration: .5 });
+    } else if (adv.suggest != null) {
+      hint.hidden = false; hint.className = "gpuhint ok";
+      hint.innerHTML = esc(I18n.t("gpu_ok", { cpu: adv.suggest }));
+    } else {
+      hint.hidden = true; hint.className = "gpuhint"; hint.innerHTML = "";
+    }
+  }
 }
 
 /* ---------------- 插槽视图 ---------------- */
@@ -242,8 +280,19 @@ function renderChrome() {
     state.admin ? "" : I18n.t("setnote_notadmin");
   const sel = $("#intervalSel");
   if (document.activeElement !== sel) sel.value = String(state.interval_ms);
+  const gsel = $("#graceSel");
+  if (document.activeElement !== gsel) gsel.value = String(state.startup_grace_ms || 0);
   const chk = $("#applyExisting");
   if (document.activeElement !== chk) chk.checked = state.apply_existing;
+
+  // 总闸开关与暂停横幅
+  const lock = $("#lockSwitch");
+  if (document.activeElement !== lock) lock.checked = state.locked;
+  $("#lockWrap").classList.toggle("off", !state.locked);
+  const pb = $("#pausedBar");
+  const wasHidden = pb.hidden;
+  pb.hidden = state.locked;
+  if (!pb.hidden && wasHidden) gsap.from(pb, { opacity: 0, y: -8, duration: .4 });
 
   if (state.tick !== $("#hb").dataset.tick) {
     $("#hb").dataset.tick = state.tick;
@@ -314,6 +363,12 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#swapBtn").addEventListener("click", doSwap);
   $("#intervalSel").addEventListener("change", (e) =>
     post("/api/settings", { interval_ms: +e.target.value }));
+  $("#graceSel").addEventListener("change", (e) =>
+    post("/api/settings", { startup_grace_ms: +e.target.value }));
+  $("#lockSwitch").addEventListener("change", (e) => {
+    post("/api/settings", { locked: e.currentTarget.checked });
+    refreshSoon();
+  });
   $("#applyExisting").addEventListener("change", (e) =>
     post("/api/settings", { apply_existing: e.currentTarget.checked }));
   poll();

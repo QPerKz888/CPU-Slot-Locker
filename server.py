@@ -20,10 +20,12 @@
 仅使用查询与亲和 API，绝不挂起 / 注入 / 杀死被监控进程。
 """
 
+import bisect
 import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import socket as _socket
 import subprocess
 import sys
@@ -187,6 +189,221 @@ def discover_sockets():
 
 
 # ----------------------------------------------------------------------------
+# NVIDIA GPU 亲和探测（只适配 N 卡；无 N 卡 / 无驱动时整体静默降级）
+# ----------------------------------------------------------------------------
+#
+# 原理（本机 E5-2686 v4 ×2 + 2×V100 实测）：
+#   1) nvidia-smi --query-compute-apps=pid,gpu_bus_id  → 哪个进程在用哪块卡（PCI 总线号）
+#   2) 每个 PCI 设备的 DEVPKEY_Device_LocationPaths（cfgmgr32，pid 37）首段
+#      形如 "PCIROOT(80)#..."，即该设备所属 root complex 的总线窗口基址；
+#      收集全机 PCI 设备即可得到各插槽的总线窗口（如 0x00 / 0x80）。
+#   3) 总线号落在哪个窗口 → 第几个 root complex → 按升序对应第几个 NUMA 节点
+#      （=本工具的 CPU 插槽号）。x86 固件按 _PXM 顺序分配总线窗口，
+#      本机交叉验证：PCI0↔bus0-0x7F↔NUMA0，PCI1↔bus0x80+-↔NUMA1。
+#   4) 引擎所有进程用到的 GPU 若跨两个总线窗口 → 正是"跨插槽走 UPI/QPI
+#      交换总线"的降速根源，直接标红；若 GPU 插槽 ≠ 引擎当前锁定插槽 → 建议改配。
+
+cfg32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+
+
+class DEVPROPKEY(ctypes.Structure):
+    _fields_ = [("d1", wt.DWORD), ("d2", wt.WORD), ("d3", wt.WORD),
+                ("d4", wt.BYTE * 8), ("pid", wt.DWORD)]
+
+
+# DEVPKEY_Device 类别 {a45c254e-df1c-4efd-8020-67d146a850e0}，pid 37 = LocationPaths
+_K_LOCPATHS = DEVPROPKEY(0xa45c254e, 0xdf1c, 0x4efd,
+                         (wt.BYTE * 8)(0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0), 37)
+cfg32.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wt.DWORD), wt.LPCWSTR, wt.ULONG]
+cfg32.CM_Get_DevNode_PropertyW.argtypes = [
+    wt.DWORD, ctypes.POINTER(DEVPROPKEY), ctypes.POINTER(wt.DWORD),
+    ctypes.c_void_p, ctypes.POINTER(wt.ULONG), wt.DWORD]
+
+_ROOT_RE = re.compile(r"PCIROOT\(([0-9A-Fa-f]+)\)")
+_BASES_CACHE = None
+
+
+def _locpaths_first(inst):
+    vt = wt.DWORD(0)
+    sz = wt.ULONG(4096)
+    buf = (ctypes.c_ubyte * 4096)()
+    if cfg32.CM_Get_DevNode_PropertyW(inst, ctypes.byref(_K_LOCPATHS),
+                                      ctypes.byref(vt), buf, ctypes.byref(sz), 0):
+        return ""
+    if vt.value not in (0x12, 0x2012, 0x10, 0x2010):  # STRING / STRING_LIST（实测本机为 0x2012）
+        return ""
+    return ctypes.cast(buf, ctypes.c_wchar_p).value or ""
+
+
+def pci_root_bases():
+    """全机 PCIROOT 总线窗口基址升序表；进程内缓存（硬件拓扑静态）。"""
+    global _BASES_CACHE
+    if _BASES_CACHE is not None:
+        return _BASES_CACHE
+    bases = set()
+    try:
+        raw = ctypes.create_unicode_buffer(262144)
+        if cfg32.CM_Get_Device_ID_ListW("PCI", raw, 524288, 3) == 0:
+            whole = ctypes.wstring_at(ctypes.addressof(raw), 262144)
+            for dev in whole.split("\x00"):
+                if not dev:
+                    continue
+                inst = wt.DWORD(0)
+                if cfg32.CM_Locate_DevNodeW(ctypes.byref(inst), dev, 0):
+                    continue
+                m = _ROOT_RE.match(_locpaths_first(inst.value))
+                if m:
+                    bases.add(int(m.group(1), 16))
+    except Exception:  # noqa  探测失败仅降级
+        pass
+    # 固件常把“窗口终点”设备（uncore 等）的路径写成下一窗口基址-1，
+    # 例如本机 PCIROOT(7F)/PCIROOT(FF)。凡 base+1 仍是 base 者视为终点剔除。
+    ordered = sorted(bases)
+    _BASES_CACHE = [b for i, b in enumerate(ordered)
+                    if i + 1 >= len(ordered) or b + 1 != ordered[i + 1]]
+    return _BASES_CACHE
+
+
+class GpuAdvisor:
+    """GPU↔插槽匹配顾问。run 循环每 5s（探测失败 30s）刷新一次，UI 只读快照。"""
+
+    def __init__(self, core):
+        self.core = core
+        self.smi = self._find_smi()
+        self.next_at = 0.0
+        self.data = {"available": False,
+                     "reason": "" if self.smi else "no_smi",
+                     "gpus": [], "advice": {}}
+
+    @staticmethod
+    def _find_smi():
+        cands = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                              "System32", "nvidia-smi.exe"),
+                 os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                              "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe")]
+        for p in cands:
+            if os.path.isfile(p):
+                return p
+        try:
+            r = subprocess.run(["where", "nvidia-smi"], capture_output=True,
+                               text=True, errors="replace", timeout=5,
+                               creationflags=_NO_WINDOW)
+            for line in (r.stdout or "").splitlines():
+                if line.strip().lower().endswith("nvidia-smi.exe"):
+                    return line.strip()
+        except Exception:  # noqa
+            pass
+        return None
+
+    def _smi(self, args):
+        try:
+            r = subprocess.run([self.smi] + args, capture_output=True, text=True,
+                               errors="replace", timeout=4, creationflags=_NO_WINDOW)
+            if r.returncode != 0:
+                return None
+            return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        except Exception:  # noqa
+            return None
+
+    def maybe_refresh(self):
+        now = time.time()
+        if now < self.next_at:
+            return
+        self.next_at = now + (5.0 if self.smi else 30.0)
+        try:
+            self._refresh()
+        except Exception:  # noqa  永不影响监控主循环
+            pass
+
+    def _refresh(self):
+        core = self.core
+        if not self.smi:
+            self.smi = self._find_smi()  # 驱动可能后装
+            if not self.smi:
+                return
+        gpu_rows = self._smi(["--query-gpu=index,name,pci.bus_id",
+                              "--format=csv,noheader,nounits"])
+        if gpu_rows is None:
+            self.data = {"available": False, "reason": "query_fail",
+                         "gpus": [], "advice": {}}
+            return
+
+        def bus_of(s):  # "00000000:81:00.0" -> 0x81
+            try:
+                return int(s.split(":")[1], 16)
+            except Exception:  # noqa
+                return None
+
+        gpus = []
+        for row in gpu_rows:
+            parts = [p.strip() for p in row.split(",")]
+            if len(parts) >= 3:
+                gpus.append({"index": parts[0], "name": parts[1],
+                             "bus": parts[2], "busnum": bus_of(parts[2])})
+        apps = self._smi(["--query-compute-apps=pid,gpu_bus_id",
+                          "--format=csv,noheader,nounits"]) or []
+        pid_bus = {}
+        for row in apps:
+            parts = [p.strip() for p in row.split(",")]
+            if len(parts) >= 2:
+                try:
+                    pid_bus[int(parts[0])] = bus_of(parts[1])
+                except ValueError:
+                    pass
+
+        bases = pci_root_bases()
+        sock_list = sorted(core.sockets)
+
+        def bus_to_socket(b):
+            """总线号 -> (插槽号, 是否可靠)。总线窗口按升序对应 NUMA 节点升序。"""
+            if b is None or not bases or not sock_list:
+                return None, False
+            idx = bisect.bisect_right(bases, b) - 1
+            if idx < 0:
+                idx = 0
+            if len(bases) != len(sock_list):
+                idx = min(idx, len(sock_list) - 1)
+                if len(bases) == 1 and len(sock_list) > 1 and bases[0] > 0x7F:
+                    idx = len(sock_list) - 1  # 只见到远端窗口：大概率是第二个插槽
+                return sock_list[idx], False
+            return sock_list[idx], True
+
+        name_by_bus = {g["busnum"]: g["name"] for g in gpus if g["busnum"] is not None}
+        advice = {}
+        for eng in core.cfg["engines"]:
+            with core.lock:
+                pids = list(core.rt[eng["id"]]["pids"].keys())
+            socks, used, unknown = {}, [], False
+            for pid in pids:
+                b = pid_bus.get(pid)
+                if b is None:
+                    continue
+                s, ok = bus_to_socket(b)
+                if s is None:
+                    unknown = True
+                    continue
+                socks[s] = socks.get(s, 0) + 1
+                used.append({"pid": pid, "bus": "%02X" % b,
+                             "socket": s, "name": name_by_bus.get(b, "GPU")})
+            if not used and not unknown:
+                continue  # 该引擎当前没有 GPU 上下文
+            item = {"gpus": used}
+            if len(socks) > 1:
+                item["span"] = True          # 跨插槽：正是降速核心源头
+            elif len(socks) == 1:
+                sug = next(iter(socks))
+                item["suggest"] = sug
+                item["mismatch"] = (sug != eng.get("cpu"))
+            else:
+                item["unknown"] = True
+            advice[eng["id"]] = item
+        self.data = {"available": True, "reason": "",
+                     "gpus": [{"index": g["index"], "name": g["name"], "bus": g["bus"]}
+                              for g in gpus],
+                     "advice": advice}
+
+
+# ----------------------------------------------------------------------------
 # 进程 / 线程枚举
 # ----------------------------------------------------------------------------
 
@@ -321,6 +538,12 @@ DEFAULT_CONFIG = {
     "port": 8757,
     "interval_ms": 1000,
     "lang": "auto",  # auto=跟随浏览器；或 zh / en / ru
+    # 总闸：false = 完全暂停一切钉核动作（含手动按钮），作为“锁定导致引擎
+    # 启动失败”等情况的逃生开关。等价命令行 SlotLock.exe --pause / --resume。
+    "locked": True,
+    # 新进程出现后宽限多少毫秒再钉核（默认 0=立即）。个别引擎初始化阶段
+    # 对亲和敏感时，可设 2000~10000 让它先完成 CUDA/线程池初始化。
+    "startup_grace_ms": 0,
     # 对“软件启动前就已存在”的进程是否自动钉核。默认 False：
     # 只接管软件启动后新出现的进程（不打扰当前正在运行的 strata）。
     # UI 上的“对已运行进程应用”可随时打开。
@@ -376,6 +599,11 @@ class Core:
         for e in cfg["engines"]:
             self.rt[e["id"]] = {"pids": {}}
         self.admin = bool(shell32.IsUserAnAdmin())
+        # GPU 匹配顾问（无 NVIDIA 环境自动静默）
+        try:
+            self.gpu = GpuAdvisor(self)
+        except Exception:  # noqa
+            self.gpu = None
 
     # ---- 日志（结构化：key + params，由前端 i18n 渲染） ----
     def log_add(self, key, level="info", **params):
@@ -448,6 +676,8 @@ class Core:
     # ---- 每 tick：发现 + 重钉 ----
     def tick_once(self):
         self.tick += 1
+        locked = self.cfg.get("locked", True)
+        grace = float(self.cfg.get("startup_grace_ms", 0) or 0) / 1000.0
         procs = enum_processes()
         now = time.time()
         with self.lock:
@@ -462,6 +692,8 @@ class Core:
                 if pid not in matched:
                     self.log_add("pid_exited", "info", label=eng["label"], pid=pid)
                     del pids[pid]
+            if not locked:
+                continue  # 总闸关闭：只登记进程，绝不钉核
             # 新出现的进程
             for pid in matched:
                 if pid not in pids:
@@ -476,7 +708,11 @@ class Core:
                     authorized = eng.get("apply", True) and (
                         after_start or self.cfg.get("apply_existing", False))
                     if authorized:
-                        self.apply_pid(eng, pid, info, "detect")
+                        if grace > 0:
+                            info["grace_until"] = now + grace  # 宽限后在重钉段补钉
+                        else:
+                            info["applied"] = True
+                            self.apply_pid(eng, pid, info, "detect")
                     else:
                         self.log_add("pid_preexist", "info", label=eng["label"], pid=pid)
             # 对已知进程按策略重钉
@@ -484,6 +720,8 @@ class Core:
                 info = pids.get(pid)
                 if info is None:
                     continue
+                if info.get("grace_until") and now < info["grace_until"]:
+                    continue  # 启动宽限期：让引擎先完成初始化
                 if info.get("status") == "watching" and not (
                         eng.get("apply", True) and (
                             self.cfg.get("apply_existing", False)
@@ -493,7 +731,9 @@ class Core:
                     continue
                 if info.get("status") == "error" and time.time() - info.get("last", 0) < 3:
                     continue  # 出错退避 3s，避免刷屏
-                self.apply_pid(eng, pid, info, "keep")
+                rsn = "keep" if info.get("applied") else "detect"
+                info["applied"] = True
+                self.apply_pid(eng, pid, info, rsn)
 
     def run(self, stop_evt):
         while not stop_evt.is_set():
@@ -502,6 +742,8 @@ class Core:
                 self.tick_once()
             except Exception as e:  # noqa  监控线程永不崩溃
                 self.log_add("watch_err", "err", err=repr(e))
+            if self.gpu:
+                self.gpu.maybe_refresh()
             dt = (time.time() - t0)
             wait = max(0.05, self.cfg["interval_ms"] / 1000.0 - dt)
             stop_evt.wait(wait)
@@ -514,7 +756,10 @@ class Core:
         return None
 
     def force_apply(self, eng):
-        """立即对当前匹配的所有进程钉核（用户显式操作，无视 apply_existing）。"""
+        """立即对当前匹配的所有进程钉核（用户显式操作，无视 apply_existing）。
+        总闸关闭时一切钉核（含手动）都被拒绝——这就是备份开关的意义。"""
+        if not self.cfg.get("locked", True):
+            return []
         names = {n.lower() for n in eng.get("exe", [])}
         matched = [pid for pid, name in enum_processes() if name.lower() in names]
         rt = self.rt[eng["id"]]
@@ -573,6 +818,8 @@ class Core:
                     })
                 if not pids:
                     status = "idle"          # 待启动
+                elif not self.cfg.get("locked", True):
+                    status = "paused"        # 总闸关闭
                 elif not e.get("apply", True):
                     status = "disabled"
                 elif any(p["status"] == "error" for p in pids):
@@ -595,10 +842,14 @@ class Core:
                 "now": time.strftime("%H:%M:%S"),
                 "interval_ms": self.cfg["interval_ms"],
                 "apply_existing": bool(self.cfg.get("apply_existing", False)),
+                "locked": bool(self.cfg.get("locked", True)),
+                "startup_grace_ms": int(self.cfg.get("startup_grace_ms", 0) or 0),
                 "lang": self.cfg.get("lang", "auto"),
                 "admin": self.admin,
                 "sockets": sockets,
                 "engines": engines,
+                "gpu": self.gpu.data if self.gpu else {
+                    "available": False, "reason": "off", "gpus": [], "advice": {}},
                 "log": list(self.log)[-80:],
             }
 
@@ -693,6 +944,13 @@ class Handler(BaseHTTPRequestHandler):
                 with core.lock:
                     if "interval_ms" in body:
                         core.cfg["interval_ms"] = max(200, min(10000, int(body["interval_ms"])))
+                    if "startup_grace_ms" in body:
+                        core.cfg["startup_grace_ms"] = max(
+                            0, min(30000, int(body["startup_grace_ms"])))
+                    if "locked" in body:
+                        core.cfg["locked"] = bool(body["locked"])
+                        core.log_add("lock_on" if core.cfg["locked"] else "lock_off",
+                                     "info")
                     if "apply_existing" in body:
                         core.cfg["apply_existing"] = bool(body["apply_existing"])
                         core.log_add("apply_existing_on" if core.cfg["apply_existing"]
@@ -793,12 +1051,34 @@ def manage_autostart(enable):
 # main
 # ----------------------------------------------------------------------------
 
+def cli_set_lock(pause):
+    """--pause / --resume：通过回环 HTTP 命令正在运行的实例，免管理员权限。"""
+    import urllib.request
+    port = int(load_config().get("port", 8757))
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:{}/api/settings".format(port),
+            data=json.dumps({"locked": not pause}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=4) as r:
+            r.read()
+    except Exception as e:  # noqa
+        print("[失败] 无法联系 SlotLock（没有在运行？端口对吗？）：%r" % e)
+        return 1
+    print("[OK] 钉核总闸已{}{}".format(
+        "暂停" if pause else "恢复",
+        "——引擎不会再被钉核（含手动按钮）" if pause else "——监控恢复每 tick 重钉"))
+    return 0
+
+
 def main():
     global core
     if "--autostart" in sys.argv:
         sys.exit(manage_autostart(True))
     if "--no-autostart" in sys.argv:
         sys.exit(manage_autostart(False))
+    if "--pause" in sys.argv or "--resume" in sys.argv:
+        sys.exit(cli_set_lock("--pause" in sys.argv))
 
     if FROZEN or sys.stdout is None:
         _setup_file_logging()

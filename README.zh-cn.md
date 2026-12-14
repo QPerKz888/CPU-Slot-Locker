@@ -29,7 +29,8 @@
 2. 它是独立后台进程：不依赖终端/IDE，关掉其它软件不会杀它；日志写在 exe 旁 `logs\slotlock.log`，配置持久化在 `config.json`。
 3. 运行中再次双击 exe = 直接重新打开 UI（单实例互斥，不会起第二份）。
 4. 开机自启（可选，登录触发 + 最高权限、无 UAC 弹窗）：命令行执行 `SlotLock.exe --autostart`；撤销用 `--no-autostart`。
-5. 停止：任务管理器结束 `SlotLock.exe`，或 UI 所在浏览器访问 `POST /api/shutdown`。
+5. 应急停机：`SlotLock.exe --pause` 立即暂停**一切**钉核（手动"立即应用"同样被拦）——万一锁定干扰引擎启动时的逃生开关；`SlotLock.exe --resume` 或界面右上"钉核总闸"开关恢复。
+6. 停止：任务管理器结束 `SlotLock.exe`，或 UI 所在浏览器访问 `POST /api/shutdown`。
 
 **方式二：源码运行**
 
@@ -38,6 +39,20 @@
 **界面**：每个引擎一张卡片，点 `CPU 0 / CPU 1` 即分配并立即应用；中间金色圆钮 = **一键对调**。引擎未运行时显示"待启动"，被启动后 ≤1 秒自动接管钉核。
 
 **界面语言**：右上角 中文 / EN / Рус 一键切换（含事件流历史条目的实时重译）；首次打开按浏览器语言自动选择，你的选择会同时记住在浏览器与 `config.json` 的 `lang` 字段（换浏览器也跟随）。内置引擎的显示名同样跟随语言（`Strata 引擎 / Strata Engine / Движок Strata`）；若你在 `config.json` 里把 `label` 改成自定义名字，则任何语言下都原样显示。
+
+## GPU 亲和建议（N 卡）
+
+双路机器最隐蔽的降速源头：**引擎钉在 CPU0，而它被分配的 GPU 挂在 CPU1**（或一次选了横跨两颗 CPU 的卡）——每个 token 的显存流量都要穿一次 CPU 交换总线（UPI/QPI）。本软件通过 `nvidia-smi`（`--query-gpu` + `--query-compute-apps`）枚举 N 卡与占用进程，判断每块卡挂在哪颗 CPU 上，并在每张引擎卡片下方给出 chip：
+
+- ✓ 绿色 —— 引擎的 GPU 与锁定插槽同侧；
+- ⚠ 琥珀 —— GPU 全在另一侧 → 点 **采纳建议** 一键把引擎移到 GPU 所在插槽；
+- ⚠ 琥珀 —— 引擎的 GPU 横跨两颗 CPU —— 正是"软件里同时勾选了 CPU0 和 CPU1 的 GPU"的场景，chip 会提示把模型收拢到同一侧的卡上。
+
+归属判定方法：每个 PCI 设备的 `DEVPKEY_Device_LocationPaths` 首段为 `PCIROOT(<基址>)`，即其 PCIe root complex 总线窗口；把所有窗口按升序对应 NUMA 节点升序（x86 固件按 `_PXM`/插槽顺序分配总线窗口——本机实测：`PCIROOT(0)`↔NUMA0、`PCIROOT(80)`↔NUMA1）。属带说明的推断性建议（UI 悬停有说明）。无 N 卡/无 N 驱动时 chip 静默消失，零打扰。
+
+## 钉核总闸（备份开关）
+
+少见但真实：个别引擎初始化阶段对亲和变化敏感，被钉核时可能启动失败。头部 **钉核总闸** 复选框（UI）或 `SlotLock.exe --pause` / `--resume`（CLI）可即时冻结*一切*钉核动作——监视 tick、进程接管、手动"立即应用"全部熄火，界面照常监控。另有 `startup_grace_ms`：新进程出现后延迟若干毫秒再首次钉核（默认 0；比如设 2000 让 CUDA/线程池先完成初始化）。
 
 ## 为什么任务管理器 / 引擎自身都"被拒绝"（根因）
 
@@ -81,6 +96,8 @@
 | 字段 | 说明 |
 |---|---|
 | `interval_ms` | 重钉周期（默认 1000，可在 UI 改 250~10000） |
+| `locked` | 钉核总闸（false=一切钉核暂停，含手动应用；UI 开关或 `--pause`/`--resume`） |
+| `startup_grace_ms` | 新进程首次钉核前的延迟毫秒（默认 0；引擎启动期对亲和敏感时设 2000~10000） |
 | `apply_existing` | 是否接管"软件启动前已存在"的进程（默认 false，避免误伤） |
 | `lang` | 界面语言 `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | 监听的进程名数组（当前：`strata.exe`、`llama-server.exe`） |
