@@ -50,6 +50,10 @@
 
 归属判定方法：每个 PCI 设备的 `DEVPKEY_Device_LocationPaths` 首段为 `PCIROOT(<基址>)`，即其 PCIe root complex 总线窗口；把所有窗口按升序对应 NUMA 节点升序（x86 固件按 `_PXM`/插槽顺序分配总线窗口——本机实测：`PCIROOT(0)`↔NUMA0、`PCIROOT(80)`↔NUMA1）。属带说明的推断性建议（UI 悬停有说明）。无 N 卡/无 N 驱动时 chip 静默消失，零打扰。
 
+**实测优先于推断。** 本机所有权威 GPU↔NUMA 接口全部不可用（NVML `GetMemoryAffinity` 在 Windows 返回 NOT_SUPPORTED、WMI 系统节点类为空、`nvidia-smi topo` 不支持、ACPI 邻近域键缺失），上面的对应关系是固件惯例推断，不是测量结果。若你自己的 A/B 实测显示另一侧更快，在设置里勾选 **「GPU 侧判定反了」**：所有建议 5 秒内对调，无需重启。做公平 A/B 有两个坑必须避开：
+1. **换侧之后必须重启引擎再测。** `SetProcessGroupAffinity` 只搬线程、不搬已分配的内存页——移动前已映射的模型页仍留在旧插槽的内存里被远程读取（首触页局部性），这会让"错误的一侧"反而更快。流程：换侧 → 重启引擎 → 再测速。
+2. 同条件对比：同 prompt、同批量、先预热，每侧各跑两轮取各自最好值。
+
 ## 钉核总闸（备份开关）
 
 少见但真实：个别引擎初始化阶段对亲和变化敏感，被钉核时可能启动失败。头部 **钉核总闸** 复选框（UI）或 `SlotLock.exe --pause` / `--resume`（CLI）可即时冻结*一切*钉核动作——监视 tick、进程接管、手动"立即应用"全部熄火，界面照常监控。另有 `startup_grace_ms`：新进程出现后延迟若干毫秒再首次钉核（默认 0；比如设 2000 让 CUDA/线程池先完成初始化）。
@@ -99,6 +103,7 @@
 | `locked` | 钉核总闸（false=一切钉核暂停，含手动应用；UI 开关或 `--pause`/`--resume`） |
 | `startup_grace_ms` | 新进程首次钉核前的延迟毫秒（默认 0；引擎启动期对亲和敏感时设 2000~10000） |
 | `apply_existing` | 是否接管"软件启动前已存在"的进程（默认 false，避免误伤） |
+| `gpu_invert` | 反转 GPU↔插槽 的推断映射（默认 false）。当"换侧并重启引擎"后的实测与绿/琥珀建议矛盾时打开——实测优先于推断 |
 | `lang` | 界面语言 `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | 监听的进程名数组（当前：`strata.exe`、`llama-server.exe`） |
 | `engines[].cpu` | 分配的物理插槽（0/1），UI 修改会即时写回 |

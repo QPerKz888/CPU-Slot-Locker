@@ -284,6 +284,8 @@ function renderChrome() {
   if (document.activeElement !== gsel) gsel.value = String(state.startup_grace_ms || 0);
   const chk = $("#applyExisting");
   if (document.activeElement !== chk) chk.checked = state.apply_existing;
+  const gi = $("#gpuInvert");
+  if (document.activeElement !== gi) gi.checked = !!state.gpu_invert;
 
   // 总闸开关与暂停横幅
   const lock = $("#lockSwitch");
@@ -371,6 +373,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("#applyExisting").addEventListener("change", (e) =>
     post("/api/settings", { apply_existing: e.currentTarget.checked }));
+  $("#gpuInvert").addEventListener("change", (e) => {
+    post("/api/settings", { gpu_invert: e.currentTarget.checked });
+    refreshSoon();
+  });
   poll();
   setInterval(poll, 1200);
 });

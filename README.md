@@ -55,6 +55,10 @@ On dual-socket boxes the #1 silent slowdown is an engine pinned to CPU0 while it
 
 Socket attribution method: each PCI device's `DEVPKEY_Device_LocationPaths` starts with `PCIROOT(<base>)`, i.e. its PCIe root complex bus window; windows sorted ascending map to NUMA nodes sorted ascending (x86 firmware assigns bus windows in `_PXM`/socket order — verified on this board: `PCIROOT(0)`↔NUMA0, `PCIROOT(80)`↔NUMA1). It is advisory heuristics, clearly labelled in the UI tooltip. No NVIDIA driver / no NVIDIA GPUs → the chips silently disappear (zero overhead).
 
+**Trust your benchmark over the heuristic.** On this board every authoritative source for GPU↔NUMA is dead (NVML `GetMemoryAffinity` → NOT_SUPPORTED on Windows, WMI system-node classes empty, `nvidia-smi topo` unsupported, ACPI proximity keys absent) — so the mapping above is firmware-convention inference, not a measurement. If your own A/B says the other side is faster, tick **GPU-side mapping is inverted** in Settings: every hint flips within 5 s, no restart needed. Two caveats for a fair A/B:
+1. **Restart the engine after moving it.** `SetProcessGroupAffinity` relocates threads but *not* already-allocated pages — a model mapped before the move keeps being read from the old socket's RAM (first-touch locality), which can make the "wrong" side look faster. Move → restart → measure.
+2. Compare like-for-like: same prompt, same batch, warm up first, run each side twice and take the better of each.
+
 ## Master lock switch (escape hatch)
 
 Rare but real: some engines are sensitive to affinity changes during initialization and may fail to start while being pinned. The header **Master lock** checkbox (UI) or `SlotLock.exe --pause` / `--resume` (CLI) freezes *every* pinning action instantly — watcher, re-pin ticks and manual Apply alike — while the UI keeps monitoring normally. Additionally `startup_grace_ms` delays the first pin of a freshly seen process (default 0; e.g. 2000 lets CUDA/thread pools finish init first).
@@ -93,6 +97,7 @@ Process mode badge: `·P` = process confined (strongest); `·T` = process refuse
 | `locked` | Master switch for everything pinning (false = nothing is pinned, manual Apply included; UI checkbox or `--pause`/`--resume`) |
 | `startup_grace_ms` | Delay before the first pin of a freshly seen process (default 0; set 2000–10000 if an engine dislikes affinity changes during startup) |
 | `apply_existing` | Also take over processes that existed before the app started (default false, avoids surprises) |
+| `gpu_invert` | Flip the inferred GPU↔socket mapping (default false). Use when a restart-after-move benchmark contradicts the green/amber hints — measurement beats inference |
 | `lang` | UI language `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | Process names to watch (currently `strata.exe`, `llama-server.exe`) |
 | `engines[].cpu` | Assigned physical socket (0/1); UI changes are written back instantly |

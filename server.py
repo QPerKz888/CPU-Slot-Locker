@@ -353,9 +353,11 @@ class GpuAdvisor:
 
         bases = pci_root_bases()
         sock_list = sorted(core.sockets)
+        invert = bool(core.cfg.get("gpu_invert", False))
 
         def bus_to_socket(b):
-            """总线号 -> (插槽号, 是否可靠)。总线窗口按升序对应 NUMA 节点升序。"""
+            """总线号 -> (插槽号, 是否可靠)。总线窗口按升序对应 NUMA 节点升序；
+            gpu_invert=True 时两侧对调（用户实测优先于固件惯例推断）。"""
             if b is None or not bases or not sock_list:
                 return None, False
             idx = bisect.bisect_right(bases, b) - 1
@@ -365,8 +367,12 @@ class GpuAdvisor:
                 idx = min(idx, len(sock_list) - 1)
                 if len(bases) == 1 and len(sock_list) > 1 and bases[0] > 0x7F:
                     idx = len(sock_list) - 1  # 只见到远端窗口：大概率是第二个插槽
-                return sock_list[idx], False
-            return sock_list[idx], True
+                ok = False
+            else:
+                ok = True
+            if invert:
+                idx = len(sock_list) - 1 - idx
+            return sock_list[idx], ok
 
         name_by_bus = {g["busnum"]: g["name"] for g in gpus if g["busnum"] is not None}
         advice = {}
@@ -544,6 +550,10 @@ DEFAULT_CONFIG = {
     # 新进程出现后宽限多少毫秒再钉核（默认 0=立即）。个别引擎初始化阶段
     # 对亲和敏感时，可设 2000~10000 让它先完成 CUDA/线程池初始化。
     "startup_grace_ms": 0,
+    # GPU↔插槽归属翻转：判定依赖“PCIe 总线窗口升序 ↔ NUMA 节点升序”的
+    # x86 固件惯例（本机无 NVML/topo/DEVPKEY 权威源可查）。若你的引擎实测
+    # 与软件建议相反（换侧需重启引擎以重置页内存落位后再比较），打开即可。
+    "gpu_invert": False,
     # 对“软件启动前就已存在”的进程是否自动钉核。默认 False：
     # 只接管软件启动后新出现的进程（不打扰当前正在运行的 strata）。
     # UI 上的“对已运行进程应用”可随时打开。
@@ -844,6 +854,7 @@ class Core:
                 "apply_existing": bool(self.cfg.get("apply_existing", False)),
                 "locked": bool(self.cfg.get("locked", True)),
                 "startup_grace_ms": int(self.cfg.get("startup_grace_ms", 0) or 0),
+                "gpu_invert": bool(self.cfg.get("gpu_invert", False)),
                 "lang": self.cfg.get("lang", "auto"),
                 "admin": self.admin,
                 "sockets": sockets,
@@ -947,6 +958,10 @@ class Handler(BaseHTTPRequestHandler):
                     if "startup_grace_ms" in body:
                         core.cfg["startup_grace_ms"] = max(
                             0, min(30000, int(body["startup_grace_ms"])))
+                    if "gpu_invert" in body:
+                        core.cfg["gpu_invert"] = bool(body["gpu_invert"])
+                        core.log_add("gpu_invert_on" if core.cfg["gpu_invert"]
+                                     else "gpu_invert_off", "info")
                     if "locked" in body:
                         core.cfg["locked"] = bool(body["locked"])
                         core.log_add("lock_on" if core.cfg["locked"] else "lock_off",
