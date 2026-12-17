@@ -63,15 +63,26 @@ Socket attribution method: each PCI device's `DEVPKEY_Device_LocationPaths` star
 
 Rare but real: some engines are sensitive to affinity changes during initialization and may fail to start while being pinned. The header **Master lock** checkbox (UI) or `SlotLock.exe --pause` / `--resume` (CLI) freezes *every* pinning action instantly — watcher, re-pin ticks and manual Apply alike — while the UI keeps monitoring normally. Additionally `startup_grace_ms` delays the first pin of a freshly seen process (default 0; e.g. 2000 lets CUDA/thread pools finish init first).
 
+## All-cores mode (dual socket)
+
+Running one engine solo and want it to eat *all 72 logical cores* instead of one socket's 36? Each engine card has an **ALL** chip. On: threads are spread round-robin across both processor groups (`thread i → group i % N`), re-pinned every second — the same machinery as normal pinning, just with a different placement table. Off (or clicking CPU0/CPU1): back to single-side pinning.
+
+Key facts, all measured on this board 2026-12-17:
+- **No restart-order problem, ever.** External `SetThreadGroupAffinity` can move threads across groups at any time, even while the process is group-confined to one socket. Toggling ALL works on *already running* engines — no launch shim, no IFEO registry edit, no restart.
+- A "multi-group creation privilege" attribute **does not exist** in Windows: the documented `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY` takes a single `GROUP_AFFINITY` and merely picks the main thread's birth group. (The old IFEO-shim idea in earlier drafts of this README was based on a myth — measured dead.)
+- Cross-socket cost is real: threads on CPU1 touching model pages first-touched on CPU0 pay UPI latency, and GPU traffic from the "wrong-side" threads crosses sockets. ALL mode is for **aggregate throughput/concurrency of a single engine**, not for latency of a GPU-pinned run. The GPU hint switches to a neutral "by-design" note in this mode.
+- API: `POST /api/mode {"id": "llama", "mode": "dual" | "single"}`; persisted as `engines[].mode`.
+
 ## Why Task Manager / the engine itself get "Access denied" (root cause)
 
-With >64 logical cores Windows enables **processor groups**: group0 = NUMA0 = CPU0 socket (36 cores), group1 = NUMA1 = CPU1 socket. Three walls stack up:
+With >64 logical cores Windows enables **processor groups**: group0 = NUMA0 = CPU0 socket (36 cores), group1 = NUMA1 = CPU1 socket. The walls that actually exist:
 
 | Channel | Mechanism | Why it fails |
 |---|---|---|
 | Task Manager "Set affinity" | `SetProcessAffinityMask` (64-bit, single-group semantics) | Once threads span two groups it must return Access denied → the "can't set it after the model loaded" symptom |
 | llama.cpp `--cpu-mask` | `SetThreadAffinityMask` (also 64-bit single-group) | The source admits it: `ggml_thread_apply_affinity` — "TODO: support > 64 CPUs"; the Windows NUMA pinning is an empty stub |
-| Calling thread-group APIs directly | `SetThreadGroupAffinity` | Returns `ERROR_ACCESS_DENIED` for any process not yet group-confined — not even SeDebugPrivilege bypasses this |
+
+*Correction (2026-12-17):* an earlier version of this table claimed external `SetThreadGroupAffinity` was refused for non-confined processes even with SeDebugPrivilege. Re-measured: with adequate rights the call succeeds **across groups** on live processes — that is precisely what enables All-cores mode. The historical symptom came from the *legacy* APIs above (and elevation mismatch), not from the group APIs.
 
 ## The break (verified working)
 
@@ -81,12 +92,12 @@ With >64 logical cores Windows enables **processor groups**: group0 = NUMA0 = CP
 
 **Secondary channel: `SetThreadGroupAffinity` re-pin every second** — sweeps any escaped or drifted thread.
 
-Process mode badge: `·P` = process confined (strongest); `·T` = process refused confinement (only happens to processes started before this tool whose threads already span both groups — a Win32 kernel limit). It then falls back to per-thread re-pinning every second, **with equivalent placement**.
+Process mode badge: `·P` = process confined (strongest); `·T` = process refused confinement (only happens to processes started before this tool whose threads already span both groups — a Win32 kernel limit). It then falls back to per-thread re-pinning every second, **with equivalent placement**. `·D` = all-cores placement across both groups.
 
 ## On "hijacking" (conclusions)
 
 - **Startup-stage hijack: the watcher already is one.** A new engine process is caught ≤1 s after creation, before its threads scatter — the group move succeeds on the first try → **born into the pinned state**, swap freely afterwards. This is why llama-server landed 77/77 threads in one shot.
-- To also cover engines started while Slot Lock was off, an IFEO launch shim works (`Image File Execution Options\<exe>\Debugger` pointing at a bootstrap that creates the process with `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY`). Caveat: the parent app's process management (stdout pipes / exit codes / kill) would then target the shim, which may disturb health checks. Say the word and it can be implemented.
+- ~~An IFEO launch shim (`Image File Execution Options\\<exe>\\Debugger`) that creates the process with a multi-group attribute~~ — **moot, measured**: Windows has no "multi-group creation" attribute (the documented one picks the main thread's birth group only), and cross-group thread moves work on live processes anyway. All-cores mode is implemented natively without touching the registry.
 - **Runtime DLL injection / remote-thread hijacking: not recommended.** Thread-group APIs + process-group relocation already cover every need; injection only adds instability and security risk.
 
 ## Configuration (config.json)
@@ -101,6 +112,7 @@ Process mode badge: `·P` = process confined (strongest); `·T` = process refuse
 | `lang` | UI language `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | Process names to watch (currently `strata.exe`, `llama-server.exe`) |
 | `engines[].cpu` | Assigned physical socket (0/1); UI changes are written back instantly |
+| `engines[].mode` | `single` (default) = pin to `cpu`; `dual` = all-cores, threads round-robin across both sockets |
 
 Process names match this machine's setup: Strata = `strata.exe` (AppData\Local\Strata\components\engine\...\strata.exe); Llama = `llama-server.exe` (`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`, launched by Unsloth Studio). Do **not** add `python.exe` to the watch list — both stacks use Python and the names would clash.
 

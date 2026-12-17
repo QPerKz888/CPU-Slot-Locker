@@ -337,3 +337,20 @@ footer code { color: #5b6d92; }
 }
 .gpuhint button:hover { transform: translateY(-1px); }
 .gpuhint button:active { transform: scale(.95); }
+
+/* ---- 全核模式 ---- */
+.dualchip {
+  font: inherit; font-weight: 600; font-size: 11.5px; letter-spacing: 1px;
+  color: var(--dim); background: transparent;
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 3px 10px; cursor: pointer; flex: 0 0 auto;
+  transition: color .2s, border-color .2s, background .2s;
+}
+.dualchip:hover { color: var(--violet); border-color: rgba(167,139,250,.5); }
+.dualchip.on {
+  color: #0b0e14; border-color: transparent;
+  background: linear-gradient(135deg, var(--violet), #c4b5fd);
+  box-shadow: 0 0 14px rgba(167,139,250,.45);
+}
+.seg.dim { opacity: .45; }
+.pill.dual { color: var(--violet); border-color: rgba(167,139,250,.5); background: rgba(167,139,250,.08); }

@@ -40,6 +40,7 @@ function cardHTML(eng, idx) {
        style="--accent:${ACCENTS[idx % 3]}">
     <div class="card-top">
       <div class="eng-name">${esc(engLabel(eng.label))}<span class="exe">${esc(eng.exe.join(" / "))}</span></div>
+      <button class="dualchip" data-role="dual" hidden></button>
       <div class="pill" data-role="pill"></div>
     </div>
     <div class="pids" data-role="pids"></div>
@@ -91,6 +92,12 @@ function wireCard(card, eng) {
     post("/api/engine", { id: eng.id, apply: e.currentTarget.checked });
     refreshSoon();
   });
+  $("[data-role=dual]", card).addEventListener("click", (e) => {
+    gsap.fromTo(e.currentTarget, { scale: .9 }, { scale: 1, duration: .35, ease: "back.out(3)" });
+    const cur = state && getEng(state, eng.id);
+    post("/api/mode", { id: eng.id, mode: cur && cur.mode === "dual" ? "single" : "dual" });
+    refreshSoon();
+  });
   // GPU 建议“采纳”按钮：chip 内容随检测重建，用事件委托挂一次即可
   card.addEventListener("click", (e) => {
     const b = e.target.closest("[data-role=gpuadopt]");
@@ -101,21 +108,32 @@ function wireCard(card, eng) {
 }
 
 function updateCard(card, eng, prevEng) {
+  const dual = eng.mode === "dual";
+  const cpuAll = state.sockets.map((s) => s.cpu).join("+");
   // 状态胶囊
   const pill = $("[data-role=pill]", card);
   let ptext = I18n.t("st_" + eng.status);
-  if (eng.status === "pinned") ptext += " CPU" + eng.cpu;
+  if (eng.status === "pinned") ptext += " " + (dual ? I18n.t("cpu_all") : "CPU" + eng.cpu);
   if (pill.textContent !== ptext) {
     pill.textContent = ptext;
     gsap.fromTo(pill, { scale: .82, opacity: .4 }, { scale: 1, opacity: 1, duration: .35, ease: "back.out(3)" });
   }
-  pill.className = "pill " + eng.status;
+  pill.className = "pill " + eng.status + (dual ? " dual" : "");
   card.classList.toggle("pinned", eng.status === "pinned");
   card.classList.toggle("error", eng.status === "error");
+  card.classList.toggle("dual", dual);
 
-  // 分段选择器滑动
+  // 全核开关 chip（多于一个插槽才有意义）
+  const dc = $("[data-role=dual]", card);
+  dc.hidden = state.sockets.length < 2;
+  dc.textContent = I18n.t("mode_all");
+  dc.title = I18n.t("mode_all_title");
+  dc.classList.toggle("on", dual);
+
+  // 分段选择器滑动（全核时变暗：线程不在单侧）
   const seg = $("[data-role=seg]", card);
   const ind = $(".seg-ind", seg);
+  seg.classList.toggle("dim", dual);
   const shift = eng.cpu * (seg.clientWidth / 2 - 4);
   gsap.to(ind, { x: shift, duration: .5, ease: "power3.inOut" });
   $$("button", seg).forEach((b) => b.classList.toggle("on", +b.dataset.cpu === eng.cpu));
@@ -126,16 +144,17 @@ function updateCard(card, eng, prevEng) {
 
   // pid 芯片
   const pids = $("[data-role=pids]", card);
-  const sig = eng.pids.map((p) => `${p.pid}:${p.status}:${p.ok}/${p.total}:${p.drift}:${p.proc_group}`).join("|");
+  const sig = eng.pids.map((p) => `${p.pid}:${p.status}:${p.ok}/${p.total}:${p.drift}:${p.proc_group}:${p.pmode}`).join("|");
   if (pids.dataset.sig !== sig) {
     pids.dataset.sig = sig;
     pids.innerHTML = eng.pids.map((p) => {
       const cls = p.status === "error" ? " err" : "";
+      const mchar = p.pmode === "D" ? "d" : (p.proc_group == null ? "t" : "p");
       const mode = p.status === "pinned"
-        ? " ·" + I18n.t(p.proc_group == null ? "mode_badge_t" : "mode_badge_p") : "";
+        ? " ·" + I18n.t("mode_badge_" + mchar) : "";
       const extra = p.status === "watching" ? I18n.t("pending") :
         p.drift ? `↻${p.drift}` : `${p.ok}/${p.total}${mode}`;
-      const tip = I18n.t(p.proc_group == null ? "mode_t_title" : "mode_p_title");
+      const tip = I18n.t("mode_" + mchar + "_title");
       return `<span class="pidchip${cls}" title="${esc(tip)}">pid <b>${p.pid}</b> · ${extra}</span>`;
     }).join("") || `<span class="pidchip" style="opacity:.45">${esc(I18n.t("no_pid"))}</span>`;
     gsap.from($$(".pidchip", pids), { opacity: 0, y: 6, duration: .3, stagger: .06 });
@@ -144,7 +163,7 @@ function updateCard(card, eng, prevEng) {
   // 线程计数 & 控件状态
   const t = eng.pids.reduce((a, p) => ({ ok: a.ok + p.ok, total: a.total + p.total }), { ok: 0, total: 0 });
   $("[data-role=threads]", card).innerHTML =
-    I18n.t("threads", { ok: t.ok, total: t.total, cpu: eng.cpu });
+    I18n.t("threads", { ok: t.ok, total: t.total, cpu: dual ? cpuAll : eng.cpu });
   const chk = $("[data-role=apply]", card);
   if (chk.checked !== eng.apply && document.activeElement !== chk) chk.checked = eng.apply;
 
@@ -157,6 +176,10 @@ function updateCard(card, eng, prevEng) {
     hint.title = adv ? I18n.t("gpu_sub") : "";
     if (!adv) {
       hint.hidden = true; hint.className = "gpuhint"; hint.innerHTML = "";
+    } else if (adv.dual) {
+      hint.hidden = false; hint.className = "gpuhint ok";
+      hint.innerHTML = esc(I18n.t("gpu_dual"));
+      gsap.from(hint, { opacity: 0, y: 5, duration: .5 });
     } else if (adv.span) {
       hint.hidden = false; hint.className = "gpuhint warn";
       hint.innerHTML = esc(I18n.t("gpu_span", {
@@ -199,7 +222,8 @@ function updateSockets() {
   for (const s of state.sockets) {
     const el = $("#sock-" + s.cpu);
     if (!el) continue;
-    const here = state.engines.filter((e) => e.cpu === s.cpu);
+    const here = state.engines.filter(
+      (e) => e.mode === "dual" || e.cpu === s.cpu);
     const pinnedEngs = here.filter((e) => e.status === "pinned");
     const errEngs = here.filter((e) => e.status === "error");
     const dots = $$(".dots i", el);

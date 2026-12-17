@@ -394,6 +394,10 @@ class GpuAdvisor:
             if not used and not unknown:
                 continue  # 该引擎当前没有 GPU 上下文
             item = {"gpus": used}
+            if eng.get("mode") == "dual" and len(core.sockets) > 1:
+                item["dual"] = True   # 全核模式：跨侧是有意为之，不再报"交叉"
+                advice[eng["id"]] = item
+                continue
             if len(socks) > 1:
                 item["span"] = True          # 跨插槽：正是降速核心源头
             elif len(socks) == 1:
@@ -524,10 +528,53 @@ def pin_process(pid, sock):
     return res
 
 
+def pin_process_dual(pid, socks):
+    """全核模式：把线程轮转分布到所有处理器组（第 i 个线程 → socks[i % N]）。
+
+    与钉侧模式互斥的两条实测事实（2026-12-17 本机）：
+      * SetThreadGroupAffinity 可被外部进程跨组调用——即使目标进程只被
+        限定在单组，无需任何“多组许可”（所谓多组创建属性在 Windows 里
+        并不存在；文档里的 GROUP_AFFINITY 属性只是给主线程选出生组）。
+      * SetProcessGroupAffinity 只能把整个进程放进单一个组——跨组分布时
+        必须跳过定组，改为纯线程级布位，每秒重钉兜底新线程。
+    """
+    res = {"total": 0, "ok": 0, "drift_before": 0, "fails": {}, "proc_group": None,
+           "proc_moved": False, "proc_move_err": None, "proc_mask_err": None,
+           "dual": True, "pgroups": {}}
+    for i, tid in enumerate(enum_threads(pid)):
+        tgt = socks[i % len(socks)]
+        target = GROUP_AFFINITY(Mask=tgt["mask"], Group=tgt["group"])
+        res["total"] += 1
+        h = k32.OpenThread(
+            THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION
+            | 0x0040, False, tid)
+        if not h:
+            code = ctypes.get_last_error()
+            res["fails"][code] = res["fails"].get(code, 0) + 1
+            continue
+        try:
+            cur = GROUP_AFFINITY()
+            got = k32.GetThreadGroupAffinity(h, ctypes.byref(cur))
+            if not (got and cur.Group == target.Group and cur.Mask == target.Mask):
+                res["drift_before"] += 1
+                if k32.SetThreadGroupAffinity(h, ctypes.byref(target)):
+                    res["ok"] += 1
+                else:
+                    code = ctypes.get_last_error()
+                    res["fails"][code] = res["fails"].get(code, 0) + 1
+                    continue
+            else:
+                res["ok"] += 1
+            g = str(target.Group)
+            res["pgroups"][g] = res["pgroups"].get(g, 0) + 1
+        finally:
+            k32.CloseHandle(h)
+    return res
+
+
 # ----------------------------------------------------------------------------
 # 配置
 # ----------------------------------------------------------------------------
-
 # 路径三兄弟：
 #   脚本态   —— 配置与 web 资源都在脚本旁
 #   exe 态   —— 配置在 exe 旁（可携带、可编辑），web 资源在 PyInstaller 解包目录
@@ -636,7 +683,13 @@ class Core:
 
     def apply_pid(self, eng, pid, info, reason):
         cpu, sock = self._engine_cpu(eng)
-        res = pin_process(pid, sock)
+        dual = eng.get("mode") == "dual" and len(self.sockets) > 1
+        if dual:
+            res = pin_process_dual(pid, [self.sockets[c] for c in sorted(self.sockets)])
+            cpu_label = "+".join(str(c) for c in sorted(self.sockets))
+        else:
+            res = pin_process(pid, sock)
+            cpu_label = cpu
         info.update({
             "total": res["total"], "ok": res["ok"],
             "drift_before": res["drift_before"],
@@ -644,15 +697,18 @@ class Core:
             "proc_moved": res["proc_moved"],
             "proc_move_err": res["proc_move_err"],
             "proc_mask_err": res["proc_mask_err"],
+            "dual": dual, "pgroups": res.get("pgroups") or {},
             "fatal": res.get("fatal"),
             "last": time.time(), "last_reason": reason,
         })
         # 结果分级：
+        #   - 全核模式                  -> 模式 D（线程轮转分布到所有组）
         #   - 进程定组成功            -> 模式 P（最强，新线程自动继承）
         #   - 进程拒绝定组(如已横跨组) -> 模式 T：线程级每秒重钉，效果等效
         #   - 只有零星线程失败(6/87 竞态) -> 忽略
         #   - 半数以上线程失败        -> 真错误
-        info["mode"] = "P" if res["proc_group"] == sock["group"] else "T"
+        info["mode"] = "D" if dual else (
+            "P" if res["proc_group"] == sock["group"] else "T")
         if res.get("fatal"):
             info["status"] = "error"
             self.log_add("pid_fatal", "err", label=eng["label"], pid=pid, err=res["fatal"])
@@ -677,10 +733,10 @@ class Core:
             info["status"] = "pinned"
         if res["drift_before"] and reason == "keep":
             self.log_add("drift_fixed", "ok", label=eng["label"], pid=pid,
-                         drift=res["drift_before"], cpu=cpu)
+                         drift=res["drift_before"], cpu=cpu_label)
         elif reason == "detect":
             self.log_add("pinned_new", "ok", label=eng["label"], pid=pid,
-                         ok=res["ok"], total=res["total"], cpu=cpu)
+                         ok=res["ok"], total=res["total"], cpu=cpu_label)
         return info
 
     # ---- 每 tick：发现 + 重钉 ----
@@ -803,8 +859,22 @@ class Core:
         if e is None or cpu not in self.sockets:
             return False
         e["cpu"] = int(cpu)
+        e["mode"] = "single"  # 显式选边 = 回到钉侧模式
         save_config(self.cfg)
         self.log_add("assigned", "info", label=e["label"], cpu=cpu)
+        self.force_apply(e)
+        return True
+
+    def set_mode(self, eid, mode):
+        """single=钉在 engines[].cpu 一侧；dual=全核（线程轮转分布所有组）。"""
+        e = self.engine_by_id(eid)
+        if e is None or mode not in ("single", "dual"):
+            return False
+        same = e.get("mode", "single") == mode
+        e["mode"] = mode
+        save_config(self.cfg)
+        if not same:
+            self.log_add("engine_mode_" + mode, "info", label=e["label"])
         self.force_apply(e)
         return True
 
@@ -822,6 +892,8 @@ class Core:
                         "ok": info.get("ok", 0),
                         "drift": info.get("drift_before", 0),
                         "proc_group": info.get("proc_group"),
+                        "pmode": info.get("mode"),
+                        "pgroups": info.get("pgroups") or {},
                         "fails": {str(k): v for k, v in info.get("fails", {}).items()},
                         "status": info.get("status", "watching"),
                         "fatal": info.get("fatal"),
@@ -841,6 +913,7 @@ class Core:
                 engines.append({
                     "id": e["id"], "label": e["label"], "exe": e["exe"],
                     "cpu": e.get("cpu"), "apply": e.get("apply", True),
+                    "mode": e.get("mode", "single"),
                     "status": status, "pids": pids,
                 })
             sockets = [{
@@ -922,6 +995,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/assign":
                 ok = core.assign(str(body.get("id")), body.get("cpu"))
+                return self._send(200 if ok else 400, {"ok": bool(ok)})
+            if path == "/api/mode":
+                ok = core.set_mode(str(body.get("id")), str(body.get("mode")))
                 return self._send(200 if ok else 400, {"ok": bool(ok)})
             if path == "/api/swap":
                 ok = core.swap()

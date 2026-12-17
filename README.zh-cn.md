@@ -58,16 +58,27 @@
 
 少见但真实：个别引擎初始化阶段对亲和变化敏感，被钉核时可能启动失败。头部 **钉核总闸** 复选框（UI）或 `SlotLock.exe --pause` / `--resume`（CLI）可即时冻结*一切*钉核动作——监视 tick、进程接管、手动"立即应用"全部熄火，界面照常监控。另有 `startup_grace_ms`：新进程出现后延迟若干毫秒再首次钉核（默认 0；比如设 2000 让 CUDA/线程池先完成初始化）。
 
+## 全核模式（双插槽铺线程）
+
+单独跑一个引擎、想让它吃满**全部 72 逻辑核**而不是一颗 CPU 的 36 核？每张引擎卡片右上角有 **全核** 芯片。打开：线程按 `第 i 个 → 组 i % N` 轮转分布到两个处理器组，每秒重钉——和钉侧模式同一套机器，只是布位表不同。关闭（或点回 CPU0/CPU1）：恢复单侧钉核。
+
+本机 2026-12-17 实测要点：
+- **不存在任何启动顺序问题。** 外部 `SetThreadGroupAffinity` 随时可跨组移动线程，进程被定组在单侧也不例外。对*已在运行*的引擎直接切换即可生效——无需启动垫片、无需 IFEO 注册表、无需重启引擎。
+- Windows 里**没有"多组创建许可"这种属性**：文档中的 `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY` 收的是单个 `GROUP_AFFINITY`，只决定主线程的出生组。（早期草案里"IFEO 垫片开双组"的构想基于讹传——已实测证伪。）
+- 跨插槽代价真实存在：CPU1 上的线程读 CPU0 上首触落位的模型页要走 UPI；"错侧"线程的 GPU 流量也跨插槽。全核模式面向**单引擎聚合吞吐/并发**，不是 GPU 同侧低延迟场景。此模式下 GPU 建议自动变为中性说明。
+- API：`POST /api/mode {"id": "llama", "mode": "dual" | "single"}`；持久化在 `engines[].mode`。
+
 ## 为什么任务管理器 / 引擎自身都"被拒绝"（根因）
 
 本机 72 逻辑核 > 64，Windows 启用**处理器组**：组0 = NUMA0 = CPU0 插槽（36核），
-组1 = NUMA1 = CPU1 插槽。三堵墙叠在一起：
+组1 = NUMA1 = CPU1 插槽。真正存在的墙：
 
 | 通道 | 机制 | 为什么失败 |
 |---|---|---|
 | 任务管理器"设置相关性" | `SetProcessAffinityMask`（64 位、单组语义） | 线程横跨两个组后必然拒绝访问 → 你的"加载完就不能设"现象 |
 | llama.cpp `--cpu-mask` | `SetThreadAffinityMask`（同为 64 位单组） | 源码自带注释：`ggml_thread_apply_affinity` "TODO: support > 64 CPUs"，且 Windows NUMA 钉核是空桩 |
-| 线程组 API 直接调用 | `SetThreadGroupAffinity` | 进程未被"定组"（group-restricted）时一律 `ERROR_ACCESS_DENIED`，即使 SeDebug 也无法绕过 |
+
+*修正（2026-12-17）：*本表早期版本称"外部调用 `SetThreadGroupAffinity` 对未定组进程一律 ACCESS_DENIED、SeDebug 也绕不过"。重新实测：权限足够时该调用对 live 进程**跨组也成功**——全核模式正是建立在这条事实之上。当年的"被拒绝"来自上面的*旧版* API（以及权限等级不匹配），不是线程组 API 本身。
 
 ## 本软件的破解方式（实测有效）
 
@@ -80,18 +91,17 @@
 
 进程模式徽章：`·P定` = 进程已定组（最强）；`·T线` = 进程拒绝定组
 （仅出现在"先于本软件启动且线程已散在双组"的进程，Win32 内核限制），
-自动回退为线程级每秒重钉，**实际落位效果等同**。
+自动回退为线程级每秒重钉，**实际落位效果等同**。`·D全核` = 线程轮转分布在两组。
 
 ## 关于"劫持"（结论）
 
 - **启动阶段劫持：监视器本身就是**。引擎创建后 ≤1s 被抓到，此时线程还没散开，
-  进程定组一次成功 → **出生即进 bug 状态**，之后随便对调。这就是实测中
+  进程定组一次成功 → **出生即进钉核状态**，之后随便对调。这就是实测中
   llama-server 77/77 线程一步到位的原因。
-- 若需要接管"插槽控制器没开着时启动的引擎"，可加 IFEO 启动重定向
-  （`Image File Execution Options\<exe>\Debugger` 指向一个用
-  `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY` 出生的启动代理）。注意副作用：
-  父程序（如 Unsloth Studio）的进程管理（stdout 管道 / 退出码 / kill）会指向
-  代理而非真引擎，可能干扰健康检查。需要时说一声即可实现。
+- ~~IFEO 启动重定向（`Image File Execution Options\<exe>\Debugger` 指向用
+  `PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY` 出生的启动代理）~~ —— **实测证伪，无需**：
+  Windows 不存在"多组创建属性"（文档属性只定主线程出生组），且跨组线程移动对
+  live 进程本来就行。全核模式原生实现，不碰注册表。
 - **运行期 DLL 注入 / 远程线程劫持：不推荐**。线程组 API + 进程组迁移已覆盖
   全部需求，注入只会引入稳定性与安全问题。
 
@@ -107,6 +117,7 @@
 | `lang` | 界面语言 `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | 监听的进程名数组（当前：`strata.exe`、`llama-server.exe`） |
 | `engines[].cpu` | 分配的物理插槽（0/1），UI 修改会即时写回 |
+| `engines[].mode` | `single`（默认）= 钉在 `cpu` 一侧；`dual` = 全核模式（线程轮转分布双插槽） |
 
 当前进程名按实际环境固化：Strata = `strata.exe`（AppData\Local\Strata\components\engine\...\strata.exe）；
 Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`，由 Unsloth Studio 拉起）。
