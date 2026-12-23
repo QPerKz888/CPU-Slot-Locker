@@ -117,7 +117,7 @@
 | `lang` | 界面语言 `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | 监听的进程名数组（当前：`strata.exe`、`llama-server.exe`） |
 | `engines[].cpu` | 分配的物理插槽（0/1），UI 修改会即时写回 |
-| `engines[].mode` | `single`（默认）= 钉在 `cpu` 一侧；`dual` = 全核模式（线程轮转分布双插槽）；`flat` = **平铺模式**：钉在本侧，但每个线程独占一颗物理核（先主后兄），消灭超线程兄弟争用——少线程重负载（CPU 专家池）常有增益。首次开启自旋标定兄弟核（约 1 秒，带正负对照抗噪，结果缓存进 `flat_map`）；标定不过自动降级为普通钉侧并稍后重试 |
+| `engines[].mode` | `single`（默认）= 钉在 `cpu` 一侧；`dual` = 全核模式（线程轮转分布双插槽）；`flat` = **平铺模式**：钉在本侧，但每个线程独占一颗物理核（先主后兄），消灭超线程兄弟争用——少线程重负载（CPU 专家池）常有增益；`flatdual` = **双U平铺**：跨两颗 CPU 一人一颗物理核（两侧主核交错发号）——双侧内存带宽 + 零 SMT 争用，收益取决于模型页是否真的分落两侧，值得亲手 A/B。首次开启自旋标定兄弟核（约 1 秒，原生线程、正负对照抗噪，结果缓存进 `flat_map`）；标定不过自动降级为普通钉侧/全核并稍后重试 |
 
 当前进程名按实际环境固化：Strata = `strata.exe`（AppData\Local\Strata\components\engine\...\strata.exe）；
 Llama = `llama-server.exe`（`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`，由 Unsloth Studio 拉起）。

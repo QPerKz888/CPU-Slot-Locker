@@ -354,3 +354,6 @@ footer code { color: #5b6d92; }
 }
 .seg.dim { opacity: .45; }
 .pill.dual { color: var(--violet); border-color: rgba(167,139,250,.5); background: rgba(167,139,250,.08); }
+
+.card-top { flex-wrap: wrap; }
+.dualchip { padding: 3px 8px; font-size: 11px; }

@@ -41,6 +41,7 @@ function cardHTML(eng, idx) {
     <div class="card-top">
       <div class="eng-name">${esc(engLabel(eng.label))}<span class="exe">${esc(eng.exe.join(" / "))}</span></div>
       <button class="dualchip" data-role="flat" hidden></button>
+      <button class="dualchip" data-role="flatdual" hidden></button>
       <button class="dualchip" data-role="dual" hidden></button>
       <div class="pill" data-role="pill"></div>
     </div>
@@ -105,6 +106,12 @@ function wireCard(card, eng) {
     post("/api/mode", { id: eng.id, mode: cur && cur.mode === "flat" ? "single" : "flat" });
     refreshSoon();
   });
+  $("[data-role=flatdual]", card).addEventListener("click", (e) => {
+    gsap.fromTo(e.currentTarget, { scale: .9 }, { scale: 1, duration: .35, ease: "back.out(3)" });
+    const cur = state && getEng(state, eng.id);
+    post("/api/mode", { id: eng.id, mode: cur && cur.mode === "flatdual" ? "single" : "flatdual" });
+    refreshSoon();
+  });
   // GPU 建议“采纳”按钮：chip 内容随检测重建，用事件委托挂一次即可
   card.addEventListener("click", (e) => {
     const b = e.target.closest("[data-role=gpuadopt]");
@@ -117,23 +124,26 @@ function wireCard(card, eng) {
 function updateCard(card, eng, prevEng) {
   const dual = eng.mode === "dual";
   const flat = eng.mode === "flat";
+  const flatdual = eng.mode === "flatdual";
+  const cross = dual || flatdual;
   const cpuAll = state.sockets.map((s) => s.cpu).join("+");
   // 状态胶囊
   const pill = $("[data-role=pill]", card);
   let ptext = I18n.t("st_" + eng.status);
   if (eng.status === "pinned")
     ptext += " " + (dual ? I18n.t("cpu_all")
-                         : "CPU" + eng.cpu + (flat ? "·" + I18n.t("mode_flat") : ""));
+      : flatdual ? I18n.t("cpu_all") + "·" + I18n.t("mode_flat2")
+      : "CPU" + eng.cpu + (flat ? "·" + I18n.t("mode_flat") : ""));
   if (pill.textContent !== ptext) {
     pill.textContent = ptext;
     gsap.fromTo(pill, { scale: .82, opacity: .4 }, { scale: 1, opacity: 1, duration: .35, ease: "back.out(3)" });
   }
-  pill.className = "pill " + eng.status + (dual || flat ? " dual" : "");
+  pill.className = "pill " + eng.status + (cross || flat ? " dual" : "");
   card.classList.toggle("pinned", eng.status === "pinned");
   card.classList.toggle("error", eng.status === "error");
-  card.classList.toggle("dual", dual || flat);
+  card.classList.toggle("dual", cross || flat);
 
-  // 全核 / 平铺芯片
+  // 模式芯片（互斥由服务端 mode 单值保证）
   const dc = $("[data-role=dual]", card);
   dc.hidden = state.sockets.length < 2;
   dc.textContent = I18n.t("mode_all");
@@ -144,11 +154,16 @@ function updateCard(card, eng, prevEng) {
   fc.textContent = I18n.t("mode_flat");
   fc.title = I18n.t("mode_flat_title");
   fc.classList.toggle("on", flat);
+  const fd = $("[data-role=flatdual]", card);
+  fd.hidden = state.sockets.length < 2;
+  fd.textContent = I18n.t("mode_flat2");
+  fd.title = I18n.t("mode_flat2_title");
+  fd.classList.toggle("on", flatdual);
 
-  // 分段选择器滑动（全核时变暗：线程不在单侧；平铺仍在单侧，不变暗）
+  // 分段选择器滑动（跨侧模式变暗：线程不在单侧；单侧平铺仍亮在本侧）
   const seg = $("[data-role=seg]", card);
   const ind = $(".seg-ind", seg);
-  seg.classList.toggle("dim", dual);
+  seg.classList.toggle("dim", cross);
   const shift = eng.cpu * (seg.clientWidth / 2 - 4);
   gsap.to(ind, { x: shift, duration: .5, ease: "power3.inOut" });
   $$("button", seg).forEach((b) => b.classList.toggle("on", +b.dataset.cpu === eng.cpu));
@@ -180,7 +195,7 @@ function updateCard(card, eng, prevEng) {
   // 线程计数 & 控件状态
   const t = eng.pids.reduce((a, p) => ({ ok: a.ok + p.ok, total: a.total + p.total }), { ok: 0, total: 0 });
   $("[data-role=threads]", card).innerHTML =
-    I18n.t("threads", { ok: t.ok, total: t.total, cpu: dual ? cpuAll : eng.cpu });
+    I18n.t("threads", { ok: t.ok, total: t.total, cpu: cross ? cpuAll : eng.cpu });
   const chk = $("[data-role=apply]", card);
   if (chk.checked !== eng.apply && document.activeElement !== chk) chk.checked = eng.apply;
 

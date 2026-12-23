@@ -394,8 +394,8 @@ class GpuAdvisor:
             if not used and not unknown:
                 continue  # 该引擎当前没有 GPU 上下文
             item = {"gpus": used}
-            if eng.get("mode") == "dual" and len(core.sockets) > 1:
-                item["dual"] = True   # 全核模式：跨侧是有意为之，不再报"交叉"
+            if eng.get("mode") in ("dual", "flatdual") and len(core.sockets) > 1:
+                item["dual"] = True   # 跨侧模式：跨插槽是有意为之，不再报"交叉"
                 advice[eng["id"]] = item
                 continue
             if len(socks) > 1:
@@ -609,18 +609,31 @@ def calibrate_siblings(group, ncpu):
     return None
 
 
-def pin_process_flat(pid, sock, cores):
-    """平铺：同侧钉核，第 i 个线程给"独占物理核"掩码（先主后兄，超量轮转）。
-    无兄弟映射(cores=None)时降级为单侧全组掩码的纯线程布位。"""
-    if not cores:
-        return pin_process_dual(pid, [sock])
+def build_flat_pattern(socks, maps):
+    """把多组的物理核合成"一人一物理核"的发号顺序：
+    先各组主逻辑核交错轮转（17 个工人 ≈ 每组 9 个，全在不同物理核），
+    核用满后再上兄弟逻辑核。socks=[(cpu,sock)...]，maps={group:[(主,兄)...]}。"""
+    prim, sib = [], []
+    lists = [(maps[s["group"]], s["group"]) for _, s in socks
+             if maps.get(s["group"])]
+    if not lists:
+        return None
+    maxlen = max(len(m) for m, _ in lists)
+    for i in range(maxlen):
+        for m, g in lists:
+            if i < len(m):
+                prim.append((g, m[i][0]))
+                sib.append((g, m[i][1]))
+    return prim + sib
+
+
+def _apply_flat_pattern(pid, pattern):
     res = {"total": 0, "ok": 0, "drift_before": 0, "fails": {}, "proc_group": None,
            "proc_moved": False, "proc_move_err": None, "proc_mask_err": None,
            "dual": False, "flat": True, "pgroups": {}}
-    pattern = [c[0] for c in cores] + [c[1] for c in cores]
     for i, tid in enumerate(enum_threads(pid)):
-        target = GROUP_AFFINITY(Mask=1 << pattern[i % len(pattern)],
-                                Group=sock["group"])
+        g, bit = pattern[i % len(pattern)]
+        target = GROUP_AFFINITY(Mask=1 << bit, Group=g)
         res["total"] += 1
         h = k32.OpenThread(
             THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION
@@ -642,11 +655,28 @@ def pin_process_flat(pid, sock, cores):
                     continue
             else:
                 res["ok"] += 1
-            g = str(target.Group)
-            res["pgroups"][g] = res["pgroups"].get(g, 0) + 1
+            key = str(target.Group)
+            res["pgroups"][key] = res["pgroups"].get(key, 0) + 1
         finally:
             k32.CloseHandle(h)
     return res
+
+
+def pin_process_flat(pid, sock, cores):
+    """平铺（单侧）：同侧钉核，每线程独占一颗物理核（先主后兄，超量轮转）。
+    无兄弟映射(cores=None)时降级为单侧全组掩码的纯线程布位。"""
+    if not cores:
+        return pin_process_dual(pid, [sock])
+    pattern = [(sock["group"], b) for b in
+               [c[0] for c in cores] + [c[1] for c in cores]]
+    return _apply_flat_pattern(pid, pattern)
+
+
+def pin_process_flatdual(pid, pattern, sock_list):
+    """双U平铺：跨两组，一人一颗物理核。映射不全时降级为普通全核轮转。"""
+    if not pattern:
+        return pin_process_dual(pid, sock_list)
+    return _apply_flat_pattern(pid, pattern)
 
 
 # ----------------------------------------------------------------------------
@@ -796,8 +826,16 @@ class Core:
         mode = eng.get("mode", "single")
         dual = mode == "dual" and len(self.sockets) > 1
         flat = mode == "flat"
+        flatdual = mode == "flatdual" and len(self.sockets) > 1
         if dual:
             res = pin_process_dual(pid, [self.sockets[c] for c in sorted(self.sockets)])
+            cpu_label = "+".join(str(c) for c in sorted(self.sockets))
+        elif flatdual:
+            socks_list = [self.sockets[c] for c in sorted(self.sockets)]
+            maps = {s["group"]: self._flat_cores(s["group"]) for s in socks_list}
+            pattern = build_flat_pattern(
+                [(c, self.sockets[c]) for c in sorted(self.sockets)], maps)
+            res = pin_process_flatdual(pid, pattern, socks_list)
             cpu_label = "+".join(str(c) for c in sorted(self.sockets))
         elif flat:
             res = pin_process_flat(pid, sock, self._flat_cores(sock["group"]))
@@ -812,7 +850,7 @@ class Core:
             "proc_moved": res["proc_moved"],
             "proc_move_err": res["proc_move_err"],
             "proc_mask_err": res["proc_mask_err"],
-            "dual": dual, "flat": flat, "pgroups": res.get("pgroups") or {},
+            "dual": dual, "flat": flat or flatdual, "pgroups": res.get("pgroups") or {},
             "fatal": res.get("fatal"),
             "last": time.time(), "last_reason": reason,
         })
@@ -825,7 +863,7 @@ class Core:
         #   - 半数以上线程失败        -> 真错误
         if dual:
             info["mode"] = "D"
-        elif flat:
+        elif flat or flatdual:
             info["mode"] = "F"
         else:
             info["mode"] = "P" if res["proc_group"] == sock["group"] else "T"
@@ -989,7 +1027,7 @@ class Core:
         """single=钉在 engines[].cpu 一侧；dual=全核（跨组轮转）；
         flat=平铺（同侧，每物理核一工人）。"""
         e = self.engine_by_id(eid)
-        if e is None or mode not in ("single", "dual", "flat"):
+        if e is None or mode not in ("single", "dual", "flat", "flatdual"):
             return False
         same = e.get("mode", "single") == mode
         e["mode"] = mode
