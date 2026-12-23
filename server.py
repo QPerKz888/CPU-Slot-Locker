@@ -573,6 +573,83 @@ def pin_process_dual(pid, socks):
 
 
 # ----------------------------------------------------------------------------
+# 平铺模式：一侧钉核 + 每线程独占一颗物理核（避开超线程兄弟争用）
+#
+# 兄弟核映射由 tools\SiblingCal.exe（原生线程标定器）实测得出——纯 Python 自旋
+# 会被 GIL 串行化而彻底失真，Win32 拓扑 API 在 19045 上的 core 条目又是未公开
+# 变体布局。标定器用"吞吐型 8 链自旋 + 逐对现基线 + 正负双对照"：
+# 兄弟对比率≈0.6、非兄弟≈1.0，噪声下输出 none → 本侧自动降级为普通钉侧，
+# 60 秒冷却后重试，成功才缓存进 config.flat_map。
+# ----------------------------------------------------------------------------
+
+
+def calibrate_siblings(group, ncpu):
+    """返回 [(primary_bit, sibling_bit), ...] 或 None。经 SiblingCal.exe 实测。"""
+    if ncpu < 4:
+        return None
+    exe = os.path.join(RES_DIR, "SiblingCal.exe")
+    if not os.path.exists(exe):
+        alt = os.path.join(RES_DIR, "tools", "SiblingCal.exe")  # 脚本态
+        if os.path.exists(alt):
+            exe = alt
+    if not os.path.exists(exe):
+        return None
+    try:
+        r = subprocess.run([exe, str(group)], capture_output=True, text=True,
+                           timeout=30, creationflags=_NO_WINDOW)
+        lines = (r.stdout or "").strip().splitlines()
+        out = lines[-1] if lines else ""
+        if out.startswith("["):
+            m = json.loads(out)
+            if (isinstance(m, list) and m
+                    and all(isinstance(c, list) and len(c) == 2 for c in m)):
+                return [(int(c[0]), int(c[1])) for c in m]
+    except Exception:  # noqa
+        pass
+    return None
+
+
+def pin_process_flat(pid, sock, cores):
+    """平铺：同侧钉核，第 i 个线程给"独占物理核"掩码（先主后兄，超量轮转）。
+    无兄弟映射(cores=None)时降级为单侧全组掩码的纯线程布位。"""
+    if not cores:
+        return pin_process_dual(pid, [sock])
+    res = {"total": 0, "ok": 0, "drift_before": 0, "fails": {}, "proc_group": None,
+           "proc_moved": False, "proc_move_err": None, "proc_mask_err": None,
+           "dual": False, "flat": True, "pgroups": {}}
+    pattern = [c[0] for c in cores] + [c[1] for c in cores]
+    for i, tid in enumerate(enum_threads(pid)):
+        target = GROUP_AFFINITY(Mask=1 << pattern[i % len(pattern)],
+                                Group=sock["group"])
+        res["total"] += 1
+        h = k32.OpenThread(
+            THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION
+            | 0x0040, False, tid)
+        if not h:
+            code = ctypes.get_last_error()
+            res["fails"][code] = res["fails"].get(code, 0) + 1
+            continue
+        try:
+            cur = GROUP_AFFINITY()
+            got = k32.GetThreadGroupAffinity(h, ctypes.byref(cur))
+            if not (got and cur.Group == target.Group and cur.Mask == target.Mask):
+                res["drift_before"] += 1
+                if k32.SetThreadGroupAffinity(h, ctypes.byref(target)):
+                    res["ok"] += 1
+                else:
+                    code = ctypes.get_last_error()
+                    res["fails"][code] = res["fails"].get(code, 0) + 1
+                    continue
+            else:
+                res["ok"] += 1
+            g = str(target.Group)
+            res["pgroups"][g] = res["pgroups"].get(g, 0) + 1
+        finally:
+            k32.CloseHandle(h)
+    return res
+
+
+# ----------------------------------------------------------------------------
 # 配置
 # ----------------------------------------------------------------------------
 # 路径三兄弟：
@@ -605,6 +682,8 @@ DEFAULT_CONFIG = {
     # 只接管软件启动后新出现的进程（不打扰当前正在运行的 strata）。
     # UI 上的“对已运行进程应用”可随时打开。
     "apply_existing": False,
+    # 平铺模式的兄弟核标定缓存（组号 -> [[主,兄],...]；空数组=该机标定失败，平铺自动降级）
+    "flat_map": {},
     "engines": [
         {"id": "strata", "label": "Strata 引擎", "exe": ["strata.exe"],
          "cpu": 1, "apply": True},
@@ -655,6 +734,8 @@ class Core:
         self.rt = {}
         for e in cfg["engines"]:
             self.rt[e["id"]] = {"pids": {}}
+        self._flat_try = {}     # 平铺标定失败冷却（内存态）
+        self._flat_warned = set()
         self.admin = bool(shell32.IsUserAnAdmin())
         # GPU 匹配顾问（无 NVIDIA 环境自动静默）
         try:
@@ -681,12 +762,46 @@ class Core:
             cpu = next(iter(self.sockets))
         return cpu, self.sockets[cpu]
 
+    def _flat_cores(self, group):
+        """取（或标定）该组的兄弟核映射。成功才写配置缓存；失败只记内存冷却
+        （60s 后重试），期间平铺自动降级为单侧全组掩码——绝不误伤。"""
+        cfgm = self.cfg.setdefault("flat_map", {})
+        key = str(group)
+        if cfgm.get(key):
+            return [tuple(c) for c in cfgm[key]]
+        now = time.time()
+        if now - self._flat_try.get(key, 0) < 60:
+            return None
+        self._flat_try[key] = now
+        ncpu = k32.GetActiveProcessorCount(wt.WORD(group))
+        m = None
+        for _ in range(2):
+            m = calibrate_siblings(group, ncpu)
+            if m:
+                break
+        if m:
+            cfgm[key] = [list(c) for c in m]
+            try:
+                save_config(self.cfg)
+            except Exception:  # noqa
+                pass
+            return [tuple(c) for c in m]
+        if key not in self._flat_warned:
+            self._flat_warned.add(key)
+            self.log_add("flat_calib_fail", "warn")
+        return None
+
     def apply_pid(self, eng, pid, info, reason):
         cpu, sock = self._engine_cpu(eng)
-        dual = eng.get("mode") == "dual" and len(self.sockets) > 1
+        mode = eng.get("mode", "single")
+        dual = mode == "dual" and len(self.sockets) > 1
+        flat = mode == "flat"
         if dual:
             res = pin_process_dual(pid, [self.sockets[c] for c in sorted(self.sockets)])
             cpu_label = "+".join(str(c) for c in sorted(self.sockets))
+        elif flat:
+            res = pin_process_flat(pid, sock, self._flat_cores(sock["group"]))
+            cpu_label = cpu
         else:
             res = pin_process(pid, sock)
             cpu_label = cpu
@@ -697,18 +812,23 @@ class Core:
             "proc_moved": res["proc_moved"],
             "proc_move_err": res["proc_move_err"],
             "proc_mask_err": res["proc_mask_err"],
-            "dual": dual, "pgroups": res.get("pgroups") or {},
+            "dual": dual, "flat": flat, "pgroups": res.get("pgroups") or {},
             "fatal": res.get("fatal"),
             "last": time.time(), "last_reason": reason,
         })
         # 结果分级：
-        #   - 全核模式                  -> 模式 D（线程轮转分布到所有组）
+        #   - 全核模式                  -> 模式 D（线程轮转分布所有组）
+        #   - 平铺模式                  -> 模式 F（同侧，每物理核一工人）
         #   - 进程定组成功            -> 模式 P（最强，新线程自动继承）
         #   - 进程拒绝定组(如已横跨组) -> 模式 T：线程级每秒重钉，效果等效
         #   - 只有零星线程失败(6/87 竞态) -> 忽略
         #   - 半数以上线程失败        -> 真错误
-        info["mode"] = "D" if dual else (
-            "P" if res["proc_group"] == sock["group"] else "T")
+        if dual:
+            info["mode"] = "D"
+        elif flat:
+            info["mode"] = "F"
+        else:
+            info["mode"] = "P" if res["proc_group"] == sock["group"] else "T"
         if res.get("fatal"):
             info["status"] = "error"
             self.log_add("pid_fatal", "err", label=eng["label"], pid=pid, err=res["fatal"])
@@ -866,9 +986,10 @@ class Core:
         return True
 
     def set_mode(self, eid, mode):
-        """single=钉在 engines[].cpu 一侧；dual=全核（线程轮转分布所有组）。"""
+        """single=钉在 engines[].cpu 一侧；dual=全核（跨组轮转）；
+        flat=平铺（同侧，每物理核一工人）。"""
         e = self.engine_by_id(eid)
-        if e is None or mode not in ("single", "dual"):
+        if e is None or mode not in ("single", "dual", "flat"):
             return False
         same = e.get("mode", "single") == mode
         e["mode"] = mode

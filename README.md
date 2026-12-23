@@ -112,7 +112,7 @@ Process mode badge: `·P` = process confined (strongest); `·T` = process refuse
 | `lang` | UI language `auto`/`zh`/`en`/`ru` |
 | `engines[].exe` | Process names to watch (currently `strata.exe`, `llama-server.exe`) |
 | `engines[].cpu` | Assigned physical socket (0/1); UI changes are written back instantly |
-| `engines[].mode` | `single` (default) = pin to `cpu`; `dual` = all-cores, threads round-robin across both sockets |
+| `engines[].mode` | `single` (default) = pin to `cpu`; `dual` = all-cores, threads round-robin across both sockets; `flat` = **Flat mode**: pinned to `cpu` side, but every thread owns one physical core (primary first, then HT siblings) — kills SMT contention for few-thread heavy pools (e.g. CPU expert pools). Sibling pairs are auto-calibrated on first enable (~1 s spin probe with positive+negative controls, cached in `flat_map`); if calibration can't prove itself against load noise it degrades to plain pinning and retries. |
 
 Process names match this machine's setup: Strata = `strata.exe` (AppData\Local\Strata\components\engine\...\strata.exe); Llama = `llama-server.exe` (`.unsloth\llama.cpp\build\bin\Release\llama-server.exe`, launched by Unsloth Studio). Do **not** add `python.exe` to the watch list — both stacks use Python and the names would clash.
 

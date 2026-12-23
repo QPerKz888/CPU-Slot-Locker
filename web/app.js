@@ -40,6 +40,7 @@ function cardHTML(eng, idx) {
        style="--accent:${ACCENTS[idx % 3]}">
     <div class="card-top">
       <div class="eng-name">${esc(engLabel(eng.label))}<span class="exe">${esc(eng.exe.join(" / "))}</span></div>
+      <button class="dualchip" data-role="flat" hidden></button>
       <button class="dualchip" data-role="dual" hidden></button>
       <div class="pill" data-role="pill"></div>
     </div>
@@ -98,6 +99,12 @@ function wireCard(card, eng) {
     post("/api/mode", { id: eng.id, mode: cur && cur.mode === "dual" ? "single" : "dual" });
     refreshSoon();
   });
+  $("[data-role=flat]", card).addEventListener("click", (e) => {
+    gsap.fromTo(e.currentTarget, { scale: .9 }, { scale: 1, duration: .35, ease: "back.out(3)" });
+    const cur = state && getEng(state, eng.id);
+    post("/api/mode", { id: eng.id, mode: cur && cur.mode === "flat" ? "single" : "flat" });
+    refreshSoon();
+  });
   // GPU 建议“采纳”按钮：chip 内容随检测重建，用事件委托挂一次即可
   card.addEventListener("click", (e) => {
     const b = e.target.closest("[data-role=gpuadopt]");
@@ -109,28 +116,36 @@ function wireCard(card, eng) {
 
 function updateCard(card, eng, prevEng) {
   const dual = eng.mode === "dual";
+  const flat = eng.mode === "flat";
   const cpuAll = state.sockets.map((s) => s.cpu).join("+");
   // 状态胶囊
   const pill = $("[data-role=pill]", card);
   let ptext = I18n.t("st_" + eng.status);
-  if (eng.status === "pinned") ptext += " " + (dual ? I18n.t("cpu_all") : "CPU" + eng.cpu);
+  if (eng.status === "pinned")
+    ptext += " " + (dual ? I18n.t("cpu_all")
+                         : "CPU" + eng.cpu + (flat ? "·" + I18n.t("mode_flat") : ""));
   if (pill.textContent !== ptext) {
     pill.textContent = ptext;
     gsap.fromTo(pill, { scale: .82, opacity: .4 }, { scale: 1, opacity: 1, duration: .35, ease: "back.out(3)" });
   }
-  pill.className = "pill " + eng.status + (dual ? " dual" : "");
+  pill.className = "pill " + eng.status + (dual || flat ? " dual" : "");
   card.classList.toggle("pinned", eng.status === "pinned");
   card.classList.toggle("error", eng.status === "error");
-  card.classList.toggle("dual", dual);
+  card.classList.toggle("dual", dual || flat);
 
-  // 全核开关 chip（多于一个插槽才有意义）
+  // 全核 / 平铺芯片
   const dc = $("[data-role=dual]", card);
   dc.hidden = state.sockets.length < 2;
   dc.textContent = I18n.t("mode_all");
   dc.title = I18n.t("mode_all_title");
   dc.classList.toggle("on", dual);
+  const fc = $("[data-role=flat]", card);
+  fc.hidden = false;
+  fc.textContent = I18n.t("mode_flat");
+  fc.title = I18n.t("mode_flat_title");
+  fc.classList.toggle("on", flat);
 
-  // 分段选择器滑动（全核时变暗：线程不在单侧）
+  // 分段选择器滑动（全核时变暗：线程不在单侧；平铺仍在单侧，不变暗）
   const seg = $("[data-role=seg]", card);
   const ind = $(".seg-ind", seg);
   seg.classList.toggle("dim", dual);
@@ -149,7 +164,9 @@ function updateCard(card, eng, prevEng) {
     pids.dataset.sig = sig;
     pids.innerHTML = eng.pids.map((p) => {
       const cls = p.status === "error" ? " err" : "";
-      const mchar = p.pmode === "D" ? "d" : (p.proc_group == null ? "t" : "p");
+      const mchar = p.pmode === "D" ? "d"
+        : p.pmode === "F" ? "f"
+        : (p.proc_group == null ? "t" : "p");
       const mode = p.status === "pinned"
         ? " ·" + I18n.t("mode_badge_" + mchar) : "";
       const extra = p.status === "watching" ? I18n.t("pending") :
